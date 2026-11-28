@@ -31,10 +31,10 @@ enum class ThinkingLevel(
 }
 
 enum class OutputLength(val label: String, val maxTokens: Int?, val instruction: String) {
-    AUTO("Auto", null, "Automatically choose the ideal response length for the question."),
-    SHORT("Lines", 160, "Keep the answer very short: 3 to 5 lines maximum."),
-    MEDIUM("Medium", 420, "Write a medium-length answer: 1 to 2 clear paragraphs."),
-    LONG("Pages", 1536, "Write a comprehensive, in-depth multi-section answer (equivalent to 1-2 pages with headings and details).")
+    AUTO("AUTO", null, "Automatically choose the ideal response length for the question."),
+    SHORT("LOW", 160, "Keep the answer very short: 3 to 5 lines maximum."),
+    MEDIUM("MID", 420, "Write a medium-length answer: 1 to 2 clear paragraphs."),
+    LONG("HIGH", 1536, "Write a comprehensive, in-depth multi-section answer with full details.")
 }
 
 data class AssistantTurnResult(
