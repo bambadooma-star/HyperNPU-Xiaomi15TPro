@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -32,6 +33,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -45,10 +47,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import com.hypernpu.ai.core.models.AcceleratorTarget
+import androidx.compose.ui.unit.sp
 import com.hypernpu.ai.core.models.ModelRepository
 import com.hypernpu.ai.llm.LlmEngine
 import com.hypernpu.ai.llm.LocalToolRegistry
@@ -64,6 +68,7 @@ data class ChatBubble(
     val id: Long,
     val isUser: Boolean,
     val text: String,
+    val thoughtText: String? = null,
     val toolBadge: String? = null
 )
 
@@ -93,6 +98,7 @@ fun ChatScreen(
     var npuOnly by remember { mutableStateOf(true) }
     var thinkingLevel by remember { mutableStateOf(ThinkingLevel.MID) }
     var outputLength by remember { mutableStateOf(OutputLength.AUTO) }
+    var showThinking by remember { mutableStateOf(false) }
     var currentBackend by remember { mutableStateOf(llmEngine.backendName) }
 
     val initialBubble = remember {
@@ -104,7 +110,7 @@ fun ChatScreen(
     }
     var messages by remember { mutableStateOf(listOf(initialBubble)) }
 
-    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
+    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length, messages.lastOrNull()?.thoughtText?.length) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
@@ -131,16 +137,25 @@ fun ChatScreen(
                 thinkingLevel = thinkingLevel,
                 outputLength = outputLength,
                 history = history,
-                onPartialUpdate = { partial ->
+                onPartialUpdate = { answer, thought ->
                     messages = messages.map {
-                        if (it.id == streamingId) it.copy(text = partial) else it
+                        if (it.id == streamingId) {
+                            it.copy(
+                                text = answer.ifBlank { if (thought.isNotBlank()) "Thinking on NPU..." else "Thinking..." },
+                                thoughtText = thought.ifBlank { null }
+                            )
+                        } else it
                     }
                 }
             )
             currentBackend = llmEngine.backendName
             messages = messages.map {
                 if (it.id == streamingId) {
-                    it.copy(text = result.replyText, toolBadge = result.executedTool)
+                    it.copy(
+                        text = result.replyText,
+                        thoughtText = result.thoughtText ?: it.thoughtText,
+                        toolBadge = result.executedTool
+                    )
                 } else it
             }
             isBusy = false
@@ -186,7 +201,12 @@ fun ChatScreen(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
-                            onClick = { if (!isBusy) messages = listOf(initialBubble) },
+                            onClick = {
+                                if (!isBusy) {
+                                    toolRegistry.resetChatSession()
+                                    messages = listOf(initialBubble)
+                                }
+                            },
                             enabled = !isBusy
                         ) {
                             Icon(Icons.Default.DeleteSweep, contentDescription = "Clear Chat")
@@ -222,6 +242,11 @@ fun ChatScreen(
                             outputLength = entries[(entries.indexOf(outputLength) + 1) % entries.size]
                         },
                         label = { Text("Out: ${outputLength.label}", style = MaterialTheme.typography.labelSmall) }
+                    )
+                    FilterChip(
+                        selected = showThinking,
+                        onClick = { showThinking = !showThinking },
+                        label = { Text(if (showThinking) "Thought: ON" else "Thought: OFF", style = MaterialTheme.typography.labelSmall) }
                     )
                 }
             }
@@ -295,6 +320,32 @@ fun ChatScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.tertiary
                             )
+                        }
+                        if (showThinking && !msg.thoughtText.isNullOrBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.background.copy(alpha = 0.55f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(Modifier.padding(8.dp)) {
+                                    Text(
+                                        text = "Thinking Process",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = msg.thoughtText,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontStyle = FontStyle.Italic,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(msg.text, style = MaterialTheme.typography.bodyMedium)

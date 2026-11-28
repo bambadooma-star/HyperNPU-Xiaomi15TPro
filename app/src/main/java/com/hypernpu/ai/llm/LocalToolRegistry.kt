@@ -19,27 +19,33 @@ data class ToolCallPayload(
     val reply: String = ""
 )
 
-enum class ThinkingLevel(val label: String, val instruction: String) {
-    LOW("LOW", "Answer directly and fast with minimal reasoning."),
-    MID("MID", "Think briefly through the key facts before answering clearly."),
-    HIGH("HIGH", "Think deeply step-by-step, verify details and edge cases, and provide a well-structured answer.")
+enum class ThinkingLevel(
+    val label: String,
+    val enableThinking: Boolean,
+    val tokenBudget: Int,
+    val instruction: String
+) {
+    LOW("LOW", false, 0, "Answer directly and fast with minimal reasoning."),
+    MID("MID", true, 256, "Think briefly through the key facts before answering clearly."),
+    HIGH("HIGH", true, 1024, "Think deeply step-by-step, verify details and edge cases, and provide a well-structured answer.")
 }
 
-enum class OutputLength(val label: String, val instruction: String) {
-    AUTO("Auto", "Automatically choose the ideal response length for the question."),
-    SHORT("Lines", "Keep the answer very short: 3 to 5 lines maximum."),
-    MEDIUM("Medium", "Write a medium-length answer: 1 to 2 clear paragraphs."),
-    LONG("Pages", "Write a comprehensive, in-depth multi-section answer (equivalent to 1-2 pages with headings and details).")
+enum class OutputLength(val label: String, val maxTokens: Int?, val instruction: String) {
+    AUTO("Auto", null, "Automatically choose the ideal response length for the question."),
+    SHORT("Lines", 160, "Keep the answer very short: 3 to 5 lines maximum."),
+    MEDIUM("Medium", 420, "Write a medium-length answer: 1 to 2 clear paragraphs."),
+    LONG("Pages", 1536, "Write a comprehensive, in-depth multi-section answer (equivalent to 1-2 pages with headings and details).")
 }
 
 data class AssistantTurnResult(
     val replyText: String,
+    val thoughtText: String? = null,
     val executedTool: String? = null,
     val navigationTarget: String? = null
 )
 
 /**
- * Module D: Conversational Orchestrator with Live Internet RAG + Local Diagnostics + Streaming & Cancel.
+ * Module D: Conversational Orchestrator with Live Internet RAG + Local Diagnostics + ThinkingConfig.
  */
 class LocalToolRegistry(
     private val arbiter: ResourceArbiter,
@@ -55,14 +61,18 @@ class LocalToolRegistry(
         llmEngine.cancelGeneration()
     }
 
+    fun resetChatSession() {
+        llmEngine.resetSession()
+    }
+
     suspend fun handleUserPrompt(
         userMessage: String,
         webEnabled: Boolean = true,
-        npuOnly: Boolean = false,
+        npuOnly: Boolean = true,
         thinkingLevel: ThinkingLevel = ThinkingLevel.MID,
         outputLength: OutputLength = OutputLength.AUTO,
         history: List<Pair<String, String>> = emptyList(),
-        onPartialUpdate: (String) -> Unit = {}
+        onPartialUpdate: (answer: String, thought: String) -> Unit = { _, _ -> }
     ): AssistantTurnResult {
         val t0 = System.currentTimeMillis()
         val isHebrew = userMessage.any { it in '\u0590'..'\u05FF' }
@@ -81,6 +91,7 @@ class LocalToolRegistry(
             lower.contains("what day") || lower.contains("what date") || lower.contains("what time") || lower == "תאריך"
         val isPhoneQuery = directTool.tool == "run_diagnostics" || lower.contains("מצב הטלפון") ||
             lower.contains("מצב טלפון") || lower.contains("phone status")
+        val isMathQuery = isPureMathQuery(lower)
 
         val contextBlocks = mutableListOf("Current Date/Time: $liveDate")
         var fallbackLiveText: String? = null
@@ -108,7 +119,7 @@ class LocalToolRegistry(
                 contextBlocks += "Live Top News Headlines:\n$joined"
                 fallbackLiveText = (if (isHebrew) "כותרות החדשות להיום ($liveDate):\n" else "Top News ($liveDate):\n") + joined
             }
-        } else if (webEnabled && !isDateQuery && !isPhoneQuery && !isGreeting(lower)) {
+        } else if (webEnabled && !isDateQuery && !isPhoneQuery && !isGreeting(lower) && !isMathQuery) {
             val snippets = webSearchEngine.searchWeb(userMessage, limit = 4)
             if (snippets.isNotEmpty()) {
                 val joined = snippets.joinToString("\n- ", prefix = "- ")
@@ -143,17 +154,25 @@ class LocalToolRegistry(
                     appendLine("User: $userMessage")
                 }
 
-                llmEngine.generateStreaming(groundedPrompt, onPartialUpdate).getOrThrow()
+                llmEngine.generateStreaming(
+                    prompt = groundedPrompt,
+                    enableThinking = thinkingLevel.enableThinking,
+                    thinkingBudget = thinkingLevel.tokenBudget,
+                    maxOutputTokens = outputLength.maxTokens,
+                    onPartial = onPartialUpdate
+                ).getOrThrow()
             }
 
             val dt = System.currentTimeMillis() - t0
             return exclusiveRes.fold(
-                onSuccess = { text ->
-                    val cleaned = text.trim().ifBlank { fallbackLiveText ?: "(Empty model output)" }
-                    HyperLog.i("Chat", "LLM replied in ${dt}ms via ${llmEngine.backendName}")
+                onSuccess = { out ->
+                    val cleaned = out.answer.trim().ifBlank { fallbackLiveText ?: "(Empty model output)" }
+                    val speedStr = if (out.approxTokPerSec > 0.1) " • ~${"%.1f".format(out.approxTokPerSec)} tok/s" else ""
+                    HyperLog.i("Chat", "LLM replied in ${dt}ms via ${llmEngine.backendName}$speedStr")
                     AssistantTurnResult(
                         replyText = cleaned,
-                        executedTool = "${bestLlm.entry.name} • ${llmEngine.backendName} • ${dt}ms"
+                        thoughtText = out.thought.trim().ifBlank { null },
+                        executedTool = "${bestLlm.entry.name} • ${llmEngine.backendName} • ${dt}ms$speedStr"
                     )
                 },
                 onFailure = { err ->
@@ -172,6 +191,12 @@ class LocalToolRegistry(
             return AssistantTurnResult(fallbackLiveText, executedTool = "Live Web/System • ${dt}ms")
         }
         return executeToolCall(directTool, isHebrew, originalInput = userMessage)
+    }
+
+    private fun isPureMathQuery(lower: String): Boolean {
+        val t = lower.trim()
+        if (t.startsWith("calculate ") || t.startsWith("calc ") || t.startsWith("חשב ")) return true
+        return t.matches(Regex("^[\\d\\s+\\-*/().=x×÷^%]+$"))
     }
 
     private fun isGreeting(lower: String): Boolean {

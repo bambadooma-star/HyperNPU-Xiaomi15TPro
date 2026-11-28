@@ -67,6 +67,7 @@ fun CurateScreen(
     val scope = rememberCoroutineScope()
     var bottomPercent by remember { mutableFloatStateOf(20f) }
     var dateFilter by remember { mutableStateOf(DateRangeFilter.ALL) }
+    var scanLimit by remember { mutableStateOf(200) }
     var candidates by remember { mutableStateOf<List<CurationCandidate>>(emptyList()) }
     var summaryLine by remember { mutableStateOf("Tap Scan Gallery to detect blurry, pocket-dark, and burst-duplicate shots.") }
 
@@ -125,6 +126,15 @@ fun CurateScreen(
                         )
                     }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(50, 200, 500, 1000).forEach { limit ->
+                        FilterChip(
+                            selected = scanLimit == limit,
+                            onClick = { scanLimit = limit },
+                            label = { Text("Max: $limit", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
                 Spacer(Modifier.height(4.dp))
                 Text(
                     summaryLine,
@@ -143,6 +153,7 @@ fun CurateScreen(
                             scope.launch {
                                 val res = curationEngine.scanGallery(
                                     bottomPercent = bottomPercent.roundToInt(),
+                                    maxPhotosToScan = scanLimit,
                                     dateFilter = dateFilter
                                 )
                                 res.fold(

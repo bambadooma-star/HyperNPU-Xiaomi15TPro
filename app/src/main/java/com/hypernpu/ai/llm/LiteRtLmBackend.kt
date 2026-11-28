@@ -7,6 +7,7 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
+import com.google.ai.edge.litertlm.ThinkingConfig
 import com.hypernpu.ai.core.logging.HyperLog
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -19,9 +20,10 @@ import kotlinx.coroutines.withContext
 
 /**
  * LiteRT-LM backend supporting:
- * - Real-time token streaming via MessageCallback (no SendChannel ABI issues)
- * - Native cancelProcess() stop support
- * - Strict NPU-Only mode (no GPU/CPU fallback) or NPU -> GPU -> CPU routing
+ * - Warm KV-Cache session reuse across turns (`sessionConversation`)
+ * - Real-time token streaming via MessageCallback + ThinkingConfig + maxOutputToken
+ * - Separate thought channel extraction (`message.channels["thought"]`)
+ * - Native cancelProcess() stop support & strict NPU-Only mode
  */
 class LiteRtLmBackend(private val context: Context) : LlmEngine {
 
@@ -32,7 +34,7 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
     private var activeBackend: String = "LiteRT-LM (Unloaded)"
 
     @Volatile
-    private var activeConversation: Conversation? = null
+    private var sessionConversation: Conversation? = null
 
     @Volatile
     private var cancelled: Boolean = false
@@ -50,6 +52,8 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
                 return@withContext Result.success(Unit)
             }
             runCatching {
+                runCatching { sessionConversation?.close() }
+                sessionConversation = null
                 engine?.close()
                 engine = null
                 loadedModelPath = null
@@ -137,75 +141,104 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
     }
 
     override fun generateStream(prompt: String): Flow<String> = flow {
-        val res = generateStreaming(prompt) {}
-        emit(res.getOrThrow())
+        val res = generateStreaming(prompt) { _, _ -> }
+        emit(res.getOrThrow().answer)
     }.flowOn(Dispatchers.IO)
 
     override suspend fun generateStreaming(
         prompt: String,
-        onToken: (String) -> Unit
-    ): Result<String> = withContext(Dispatchers.IO) {
+        enableThinking: Boolean,
+        thinkingBudget: Int,
+        maxOutputTokens: Int?,
+        onPartial: (answer: String, thought: String) -> Unit
+    ): Result<GenerationOutput> = withContext(Dispatchers.IO) {
         val currentEngine = engine ?: return@withContext Result.failure(IllegalStateException("LLM engine not loaded"))
         val t0 = System.currentTimeMillis()
         cancelled = false
-        val deferred = CompletableDeferred<String>()
-        val sb = StringBuilder()
-        var conv: Conversation? = null
+        val deferred = CompletableDeferred<Pair<String, String>>()
+        val answerSb = StringBuilder()
+        val thoughtSb = StringBuilder()
 
         try {
-            HyperLog.i("LLM", "Starting streaming generation on $activeBackend...")
-            conv = currentEngine.createConversation()
-            activeConversation = conv
+            val warm = sessionConversation?.takeIf { it.isAlive }
+            val conv = warm ?: currentEngine.createConversation().also { sessionConversation = it }
+            HyperLog.i("LLM", "Streaming on $activeBackend (warmKV=${warm != null}, thinking=$enableThinking, budget=$thinkingBudget, maxOut=$maxOutputTokens)")
 
-            conv.sendMessageAsync(prompt, object : MessageCallback {
-                override fun onMessage(message: Message) {
-                    if (cancelled) return
-                    val chunk = message.toString()
-                    if (chunk.isNotEmpty()) {
-                        sb.append(chunk)
-                        onToken(sb.toString())
+            val thinkingCfg = ThinkingConfig(
+                enableThinking = enableThinking,
+                thinkingTokenBudget = thinkingBudget
+            )
+
+            conv.sendMessageAsync(
+                text = prompt,
+                callback = object : MessageCallback {
+                    override fun onMessage(message: Message) {
+                        if (cancelled) return
+                        val thoughtChunk = message.channels["thought"].orEmpty()
+                        if (thoughtChunk.isNotEmpty()) {
+                            thoughtSb.append(thoughtChunk)
+                        }
+                        val answerChunk = message.toString()
+                        if (answerChunk.isNotEmpty()) {
+                            answerSb.append(answerChunk)
+                        }
+                        if (thoughtChunk.isNotEmpty() || answerChunk.isNotEmpty()) {
+                            onPartial(answerSb.toString(), thoughtSb.toString())
+                        }
                     }
-                }
 
-                override fun onDone() {
-                    deferred.complete(sb.toString())
-                }
-
-                override fun onError(throwable: Throwable) {
-                    if (cancelled) {
-                        val partial = sb.toString().trimEnd()
-                        val stopped = if (partial.isEmpty()) "[Stopped]" else "$partial\n\n[Stopped]"
-                        deferred.complete(stopped)
-                    } else {
-                        deferred.completeExceptionally(throwable)
+                    override fun onDone() {
+                        deferred.complete(answerSb.toString() to thoughtSb.toString())
                     }
-                }
-            })
 
-            val finalReply = deferred.await()
-            val dt = System.currentTimeMillis() - t0
-            HyperLog.i("LLM", "Generated ${finalReply.length} chars on $activeBackend in ${dt}ms (cancelled=$cancelled)")
-            Result.success(finalReply)
+                    override fun onError(throwable: Throwable) {
+                        if (cancelled) {
+                            val partial = answerSb.toString().trimEnd()
+                            val stopped = if (partial.isEmpty()) "[Stopped]" else "$partial\n\n[Stopped]"
+                            deferred.complete(stopped to thoughtSb.toString())
+                        } else {
+                            deferred.completeExceptionally(throwable)
+                        }
+                    }
+                },
+                maxOutputToken = maxOutputTokens,
+                thinkingConfig = thinkingCfg
+            )
+
+            val (finalAnswer, finalThought) = deferred.await()
+            val dt = (System.currentTimeMillis() - t0).coerceAtLeast(50L)
+            val approxTokens = ((finalAnswer.length + finalThought.length) / 4.0).coerceAtLeast(1.0)
+            val tokPerSec = approxTokens / (dt / 1000.0)
+            HyperLog.i(
+                "LLM",
+                "Generated ${finalAnswer.length} ans + ${finalThought.length} thought chars in ${dt}ms (~${"%.1f".format(tokPerSec)} tok/s)"
+            )
+            Result.success(GenerationOutput(finalAnswer, finalThought, dt, tokPerSec))
         } catch (t: Throwable) {
+            resetSession()
             if (cancelled) {
-                val partial = sb.toString().trimEnd()
+                val dt = (System.currentTimeMillis() - t0).coerceAtLeast(50L)
+                val partial = answerSb.toString().trimEnd()
                 val stopped = if (partial.isEmpty()) "[Stopped]" else "$partial\n\n[Stopped]"
-                Result.success(stopped)
+                Result.success(GenerationOutput(stopped, thoughtSb.toString(), dt, 0.0))
             } else {
                 HyperLog.e("LLM", "Streaming generation failed on $activeBackend", t)
                 Result.failure(t)
             }
-        } finally {
-            activeConversation = null
-            runCatching { conv?.close() }
         }
     }
 
-    override suspend fun generateOnce(prompt: String): Result<String> = generateStreaming(prompt) {}
+    override suspend fun generateOnce(prompt: String): Result<String> =
+        generateStreaming(prompt) { _, _ -> }.map { it.answer }
+
+    override fun resetSession() {
+        runCatching { sessionConversation?.close() }
+        sessionConversation = null
+    }
 
     override fun cancelGeneration() {
         cancelled = true
-        val conv = activeConversation
+        val conv = sessionConversation
         if (conv != null) {
             HyperLog.i("LLM", "Cancelling active NPU/GPU generation...")
             runCatching { conv.cancelProcess() }
@@ -215,6 +248,7 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
     override suspend fun unload() = mutex.withLock {
         withContext(Dispatchers.IO) {
             cancelGeneration()
+            resetSession()
             runCatching { engine?.close() }
             engine = null
             loadedModelPath = null
