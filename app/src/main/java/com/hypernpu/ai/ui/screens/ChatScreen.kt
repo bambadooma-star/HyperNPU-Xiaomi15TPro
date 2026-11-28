@@ -1,5 +1,6 @@
 package com.hypernpu.ai.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -25,6 +26,8 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.AssistChip
@@ -137,6 +140,7 @@ fun ChatScreen(
     var thinkingLevel by remember { mutableStateOf(ThinkingLevel.MID) }
     var outputLength by remember { mutableStateOf(OutputLength.AUTO) }
     var showThinking by remember { mutableStateOf(false) }
+    var settingsExpanded by remember { mutableStateOf(false) }
     var currentBackend by remember { mutableStateOf(llmEngine.backendName) }
 
     LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length, messages.lastOrNull()?.thoughtText?.length) {
@@ -244,19 +248,25 @@ fun ChatScreen(
         ) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { settingsExpanded = !settingsExpanded },
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (activeLlm != null) "Model: ${activeLlm.entry.name}" else "Model: None (Live Web Router)",
+                            text = if (activeLlm != null) activeLlm.entry.name else "No LLM (Live Web Router)",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = if (activeLlm != null) EmeraldOk else AmberWarn
                         )
                         Text(
-                            text = "Engine: $currentBackend",
+                            text = if (settingsExpanded) {
+                                "Engine: $currentBackend"
+                            } else {
+                                "${if (npuOnly) "NPU Only" else "Auto"} • ${if (webEnabled) "Web" else "Offline"} • Think: ${thinkingLevel.label} • Out: ${outputLength.label}"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -277,64 +287,73 @@ fun ChatScreen(
                         ) {
                             Icon(Icons.Default.AddComment, contentDescription = "New Chat")
                         }
-                        OutlinedButton(onClick = onOpenModelManager) {
-                            Text("Switch", maxLines = 1, softWrap = false)
+                        IconButton(onClick = { settingsExpanded = !settingsExpanded }) {
+                            Icon(
+                                imageVector = if (settingsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (settingsExpanded) "Minimize Settings" else "Expand Settings"
+                            )
                         }
                     }
                 }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = webEnabled,
-                        onClick = { webEnabled = !webEnabled },
-                        label = { Text(if (webEnabled) "Web: ON" else "Web: OFF", style = MaterialTheme.typography.labelSmall) }
-                    )
-                    FilterChip(
-                        selected = npuOnly,
-                        onClick = { npuOnly = !npuOnly },
-                        label = { Text(if (npuOnly) "NPU Only: ON" else "NPU Only: OFF", style = MaterialTheme.typography.labelSmall) }
-                    )
-                    FilterChip(
-                        selected = thinkingLevel != ThinkingLevel.LOW,
-                        onClick = {
-                            val entries = ThinkingLevel.entries
-                            thinkingLevel = entries[(entries.indexOf(thinkingLevel) + 1) % entries.size]
-                        },
-                        label = { Text("Think: ${thinkingLevel.label}", style = MaterialTheme.typography.labelSmall) }
-                    )
-                    FilterChip(
-                        selected = outputLength != OutputLength.AUTO,
-                        onClick = {
-                            val entries = OutputLength.entries
-                            outputLength = entries[(entries.indexOf(outputLength) + 1) % entries.size]
-                        },
-                        label = { Text("Out: ${outputLength.label}", style = MaterialTheme.typography.labelSmall) }
-                    )
-                    FilterChip(
-                        selected = showThinking,
-                        onClick = { showThinking = !showThinking },
-                        label = { Text(if (showThinking) "Thought: ON" else "Thought: OFF", style = MaterialTheme.typography.labelSmall) }
-                    )
+                AnimatedVisibility(visible = settingsExpanded) {
+                    Column {
+                        Spacer(Modifier.height(4.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = webEnabled,
+                                onClick = { webEnabled = !webEnabled },
+                                label = { Text(if (webEnabled) "Web: ON" else "Web: OFF", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = npuOnly,
+                                onClick = { npuOnly = !npuOnly },
+                                label = { Text(if (npuOnly) "NPU Only: ON" else "NPU Only: OFF", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = thinkingLevel != ThinkingLevel.LOW,
+                                onClick = {
+                                    val entries = ThinkingLevel.entries
+                                    thinkingLevel = entries[(entries.indexOf(thinkingLevel) + 1) % entries.size]
+                                },
+                                label = { Text("Think: ${thinkingLevel.label}", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = outputLength != OutputLength.AUTO,
+                                onClick = {
+                                    val entries = OutputLength.entries
+                                    outputLength = entries[(entries.indexOf(outputLength) + 1) % entries.size]
+                                },
+                                label = { Text("Out: ${outputLength.label}", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = showThinking,
+                                onClick = { showThinking = !showThinking },
+                                label = { Text(if (showThinking) "Thought: ON" else "Thought: OFF", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            OutlinedButton(onClick = onOpenModelManager) {
+                                Text("Switch Model", maxLines = 1, softWrap = false)
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            listOf(
+                                "חדשות" to "תעשה לי סיכום חדשות היום",
+                                "תאריך" to "איזה יום היום?",
+                                "מצב טלפון" to "מה מצב הטלפון?",
+                                "סוללה" to "בדוק סוללה וטמפרטורה"
+                            ).forEach { (label, prompt) ->
+                                AssistChip(
+                                    onClick = { send(prompt) },
+                                    enabled = !isBusy,
+                                    label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) }
+                                )
+                            }
+                        }
+                    }
                 }
-            }
-        }
-
-        Spacer(Modifier.height(6.dp))
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            listOf(
-                "חדשות" to "תעשה לי סיכום חדשות היום",
-                "תאריך" to "איזה יום היום?",
-                "מצב טלפון" to "מה מצב הטלפון?",
-                "סוללה" to "בדוק סוללה וטמפרטורה"
-            ).forEach { (label, prompt) ->
-                AssistChip(
-                    onClick = { send(prompt) },
-                    enabled = !isBusy,
-                    label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) }
-                )
             }
         }
 
