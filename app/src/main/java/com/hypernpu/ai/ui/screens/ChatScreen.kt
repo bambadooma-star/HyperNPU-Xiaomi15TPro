@@ -1,5 +1,6 @@
 package com.hypernpu.ai.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,17 +22,22 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -39,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,6 +62,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hypernpu.ai.core.models.ModelRepository
+import com.hypernpu.ai.llm.ChatHistoryStore
+import com.hypernpu.ai.llm.ChatSession
 import com.hypernpu.ai.llm.LlmEngine
 import com.hypernpu.ai.llm.LocalToolRegistry
 import com.hypernpu.ai.llm.OutputLength
@@ -63,6 +73,9 @@ import com.hypernpu.ai.ui.theme.CoralAlert
 import com.hypernpu.ai.ui.theme.EmeraldOk
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class ChatBubble(
     val id: Long,
@@ -72,12 +85,13 @@ data class ChatBubble(
     val toolBadge: String? = null
 )
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     toolRegistry: LocalToolRegistry,
     modelRepository: ModelRepository,
     llmEngine: LlmEngine,
+    chatHistoryStore: ChatHistoryStore,
     onOpenModelManager: () -> Unit,
     onNavigateTab: (String) -> Unit
 ) {
@@ -91,6 +105,30 @@ fun ChatScreen(
         modelRepository.getBestInstalledLlmModel()
     }
 
+    val welcomeBubble = remember {
+        ChatBubble(
+            id = 1L,
+            isUser = false,
+            text = "HyperNPU Assistant ready (Live Web + Phone Telemetry). Ask anything in Hebrew or English!"
+        )
+    }
+
+    var currentSessionId by remember {
+        val latest = chatHistoryStore.listSessions().firstOrNull() ?: chatHistoryStore.createSession()
+        mutableLongStateOf(latest.id)
+    }
+    var messages by remember {
+        val stored = chatHistoryStore.getMessages(currentSessionId)
+        val initial = if (stored.isEmpty()) {
+            listOf(welcomeBubble)
+        } else {
+            stored.map { ChatBubble(it.id + 10_000L, it.isUser, it.text, it.thoughtText, it.toolBadge) }
+        }
+        mutableStateOf(initial)
+    }
+    var sessions by remember { mutableStateOf(chatHistoryStore.listSessions()) }
+    var showHistorySheet by remember { mutableStateOf(false) }
+
     var input by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
@@ -101,19 +139,32 @@ fun ChatScreen(
     var showThinking by remember { mutableStateOf(false) }
     var currentBackend by remember { mutableStateOf(llmEngine.backendName) }
 
-    val initialBubble = remember {
-        ChatBubble(
-            id = 1L,
-            isUser = false,
-            text = "HyperNPU Assistant ready (Live Web + Phone Telemetry). Ask anything in Hebrew or English!"
-        )
-    }
-    var messages by remember { mutableStateOf(listOf(initialBubble)) }
-
     LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length, messages.lastOrNull()?.thoughtText?.length) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
+    }
+
+    fun startNewChat() {
+        if (isBusy) return
+        toolRegistry.resetChatSession()
+        val fresh = chatHistoryStore.createSession()
+        currentSessionId = fresh.id
+        messages = listOf(welcomeBubble)
+        sessions = chatHistoryStore.listSessions()
+    }
+
+    fun loadSession(session: ChatSession) {
+        if (isBusy) return
+        toolRegistry.resetChatSession()
+        currentSessionId = session.id
+        val stored = chatHistoryStore.getMessages(session.id)
+        messages = if (stored.isEmpty()) {
+            listOf(welcomeBubble)
+        } else {
+            stored.map { ChatBubble(it.id + 10_000L, it.isUser, it.text, it.thoughtText, it.toolBadge) }
+        }
+        showHistorySheet = false
     }
 
     fun send(prompt: String) {
@@ -124,6 +175,8 @@ fun ChatScreen(
         val history = messages.filter { it.id != 1L }.takeLast(6).map {
             (if (it.isUser) "User" else "Assistant") to it.text
         }
+        chatHistoryStore.appendMessage(currentSessionId, isUser = true, text = trimmed)
+
         val userMsg = ChatBubble(System.nanoTime(), isUser = true, text = trimmed)
         val streamingId = System.nanoTime() + 1L
         val placeholderAi = ChatBubble(streamingId, isUser = false, text = "Thinking...", toolBadge = "Streaming...")
@@ -149,11 +202,20 @@ fun ChatScreen(
                 }
             )
             currentBackend = llmEngine.backendName
+            val finalThought = result.thoughtText ?: messages.firstOrNull { it.id == streamingId }?.thoughtText
+            chatHistoryStore.appendMessage(
+                sessionId = currentSessionId,
+                isUser = false,
+                text = result.replyText,
+                thoughtText = finalThought,
+                toolBadge = result.executedTool
+            )
+            sessions = chatHistoryStore.listSessions()
             messages = messages.map {
                 if (it.id == streamingId) {
                     it.copy(
                         text = result.replyText,
-                        thoughtText = result.thoughtText ?: it.thoughtText,
+                        thoughtText = finalThought,
                         toolBadge = result.executedTool
                     )
                 } else it
@@ -202,14 +264,18 @@ fun ChatScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
                             onClick = {
-                                if (!isBusy) {
-                                    toolRegistry.resetChatSession()
-                                    messages = listOf(initialBubble)
-                                }
+                                sessions = chatHistoryStore.listSessions()
+                                showHistorySheet = true
                             },
                             enabled = !isBusy
                         ) {
-                            Icon(Icons.Default.DeleteSweep, contentDescription = "Clear Chat")
+                            Icon(Icons.Default.History, contentDescription = "Chat History")
+                        }
+                        IconButton(
+                            onClick = { startNewChat() },
+                            enabled = !isBusy
+                        ) {
+                            Icon(Icons.Default.AddComment, contentDescription = "New Chat")
                         }
                         OutlinedButton(onClick = onOpenModelManager) {
                             Text("Switch", maxLines = 1, softWrap = false)
@@ -387,6 +453,95 @@ fun ChatScreen(
                 IconButton(onClick = { send(input) }) {
                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send")
                 }
+            }
+        }
+    }
+
+    if (showHistorySheet) {
+        val dateFmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
+        ModalBottomSheet(onDismissRequest = { showHistorySheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Chat History (${sessions.size})",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Button(onClick = {
+                        showHistorySheet = false
+                        startNewChat()
+                    }) {
+                        Text("New Chat", maxLines = 1, softWrap = false)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.height(380.dp)
+                ) {
+                    items(sessions, key = { it.id }) { session ->
+                        val isCurrent = session.id == currentSessionId
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isCurrent) {
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { loadSession(session) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = session.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "${dateFmt.format(Date(session.updatedAt))} • ${session.messageCount} msgs",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(onClick = {
+                                    chatHistoryStore.deleteSession(session.id)
+                                    val remaining = chatHistoryStore.listSessions()
+                                    sessions = remaining
+                                    if (session.id == currentSessionId) {
+                                        val next = remaining.firstOrNull() ?: chatHistoryStore.createSession()
+                                        loadSession(next)
+                                    }
+                                }) {
+                                    Icon(
+                                        Icons.Default.DeleteOutline,
+                                        contentDescription = "Delete Chat",
+                                        tint = CoralAlert
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
             }
         }
     }

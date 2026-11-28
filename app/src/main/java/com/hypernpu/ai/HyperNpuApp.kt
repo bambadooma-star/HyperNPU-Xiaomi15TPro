@@ -4,6 +4,7 @@ import android.app.Application
 import com.hypernpu.ai.core.arbiter.ResourceArbiter
 import com.hypernpu.ai.core.models.ModelRepository
 import com.hypernpu.ai.diagnostics.DiagnosticsEngine
+import com.hypernpu.ai.llm.ChatHistoryStore
 import com.hypernpu.ai.llm.LiteRtLmBackend
 import com.hypernpu.ai.llm.LlmEngine
 import com.hypernpu.ai.llm.LocalToolRegistry
@@ -22,6 +23,7 @@ class AppContainer(app: Application) {
     val visualRagEngine = VisualRagEngine(app, arbiter, visionEngine, modelRepository, vectorStore)
     val diagnosticsEngine = DiagnosticsEngine(app)
     val webSearchEngine = WebSearchEngine()
+    val chatHistoryStore = ChatHistoryStore(app)
     val llmEngine: LlmEngine = LiteRtLmBackend(app)
     val toolRegistry = LocalToolRegistry(
         arbiter = arbiter,
