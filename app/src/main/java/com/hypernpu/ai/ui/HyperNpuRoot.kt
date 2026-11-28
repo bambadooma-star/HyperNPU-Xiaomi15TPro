@@ -1,8 +1,11 @@
 package com.hypernpu.ai.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -129,8 +132,13 @@ fun HyperNpuRoot(container: AppContainer) {
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text("HyperNPU", fontWeight = FontWeight.Bold)
+                                val subtitle = if (arbiterState.isBusy) {
+                                    "BUSY: ${arbiterState.busyTaskLabel} • ${arbiterState.availableRamMb}MB RAM"
+                                } else {
+                                    "${arbiterState.activeWorkload.label} • ${arbiterState.availableRamMb}MB RAM • ${arbiterState.thermalLabel}"
+                                }
                                 Text(
-                                    "${arbiterState.activeWorkload.label} • ${arbiterState.availableRamMb}MB RAM • ${arbiterState.thermalLabel}",
+                                    subtitle,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -182,26 +190,58 @@ fun HyperNpuRoot(container: AppContainer) {
                     .padding(innerPadding)
                     .consumeWindowInsets(innerPadding)
             ) {
-                if (!hasMediaPermission && selectedTab in listOf(0, 1)) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                if (selectedTab in listOf(0, 1)) {
+                    if (!hasMediaPermission) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                "Gallery permission needed for Smart Curation & Search.",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f)
-                            )
-                            androidx.compose.material3.TextButton(
-                                onClick = { permissionLauncher.launch(mediaPermissions) }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("Grant")
+                                Text(
+                                    "Gallery permission needed for Smart Curation & Search.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                androidx.compose.material3.TextButton(
+                                    onClick = { permissionLauncher.launch(mediaPermissions) }
+                                ) {
+                                    Text("Grant")
+                                }
+                            }
+                        }
+                    } else if (hasPartialGalleryOnly(context)) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Partial gallery access (selected photos only).",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                androidx.compose.material3.TextButton(
+                                    onClick = {
+                                        val intent = Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.fromParts("package", context.packageName, null)
+                                        )
+                                        context.startActivity(intent)
+                                    }
+                                ) {
+                                    Text("Full Access", maxLines = 1, softWrap = false)
+                                }
                             }
                         }
                     }
@@ -218,7 +258,10 @@ fun HyperNpuRoot(container: AppContainer) {
                         hasPermission = hasMediaPermission,
                         onRequestPermission = { permissionLauncher.launch(mediaPermissions) }
                     )
-                    2 -> DiagnosticsScreen(diagnosticsEngine = container.diagnosticsEngine)
+                    2 -> DiagnosticsScreen(
+                        diagnosticsEngine = container.diagnosticsEngine,
+                        toolRegistry = container.toolRegistry
+                    )
                     3 -> ChatScreen(
                         toolRegistry = container.toolRegistry,
                         modelRepository = container.modelRepository,
@@ -260,4 +303,11 @@ private fun hasGalleryAccess(context: android.content.Context): Boolean {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
     } else false
     return full || partial
+}
+
+private fun hasPartialGalleryOnly(context: android.content.Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+    val full = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+    val partial = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+    return !full && partial
 }

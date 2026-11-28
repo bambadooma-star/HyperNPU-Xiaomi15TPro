@@ -20,11 +20,13 @@ import kotlinx.coroutines.sync.withLock
 enum class WorkloadKind(val label: String) {
     NONE("Idle"),
     VISION_NPU("Vision (NPU 890)"),
-    LLM_ENGINE("LLM (GPU/NPU)")
+    LLM_ENGINE("LLM (NPU 890)")
 }
 
 data class ArbiterState(
     val activeWorkload: WorkloadKind = WorkloadKind.NONE,
+    val isBusy: Boolean = false,
+    val busyTaskLabel: String? = null,
     val availableRamMb: Long = 0L,
     val totalRamMb: Long = 0L,
     val lowMemory: Boolean = false,
@@ -35,9 +37,10 @@ data class ArbiterState(
 )
 
 /**
- * Dynamic Resource & Thermal Governance for Xiaomi 15T Pro (12GB LPDDR5X).
- * Enforces strict mutual exclusion between heavy Vision NPU pipelines and 2B-4B LLMs
- * to prevent Android lmkd OOM kills, and throttles batch sizes under thermal pressure.
+ * Dynamic Resource, Thermal & Mutual-Exclusion Governance for Xiaomi 15T Pro.
+ * - Prevents concurrent Vision + LLM execution (blocks misuse while an NPU task is in-flight).
+ * - Automatically unloads the previous model when switching between Vision and LLM.
+ * - Auto-unloads idle models after 60s to keep RAM free.
  */
 class ResourceArbiter(private val context: Context) {
 
@@ -48,7 +51,7 @@ class ResourceArbiter(private val context: Context) {
     private var onEvictVision: (suspend () -> Unit)? = null
     private var onEvictLlm: (suspend () -> Unit)? = null
 
-    private val _state = MutableStateFlow(readSystemState(WorkloadKind.NONE, null))
+    private val _state = MutableStateFlow(readSystemState(WorkloadKind.NONE, false, null, null))
     val state: StateFlow<ArbiterState> = _state.asStateFlow()
 
     fun registerEvictionHooks(
@@ -59,8 +62,59 @@ class ResourceArbiter(private val context: Context) {
         onEvictLlm = evictLlm
     }
 
+    /**
+     * Runs [block] under strict exclusive NPU ownership.
+     * Refuses concurrent workloads while another task is active, and automatically
+     * unloads any conflicting model before starting.
+     */
+    suspend fun <T> withExclusiveWorkload(
+        kind: WorkloadKind,
+        taskLabel: String,
+        block: suspend () -> T
+    ): Result<T> {
+        val lockResult = mutex.withLock {
+            if (_state.value.isBusy) {
+                val running = _state.value.busyTaskLabel ?: _state.value.activeWorkload.label
+                HyperLog.w("Arbiter", "Blocked '$taskLabel' because '$running' is still running")
+                return@withLock Result.failure<Unit>(
+                    IllegalStateException("NPU 890 is busy with '$running'. Wait for it to finish or tap Stop first.")
+                )
+            }
+            acquireInternal(kind, isBusy = true, busyTaskLabel = taskLabel).map { Unit }
+        }
+        if (lockResult.isFailure) {
+            return Result.failure(lockResult.exceptionOrNull()!!)
+        }
+
+        return try {
+            Result.success(block())
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            mutex.withLock {
+                val active = _state.value.activeWorkload
+                _state.value = readSystemState(active, isBusy = false, busyTaskLabel = null, _state.value.lastEvictionReason)
+                scheduleIdleUnload(active)
+            }
+        }
+    }
+
     suspend fun acquireWorkload(requested: WorkloadKind): Result<ArbiterState> = mutex.withLock {
-        val current = readSystemState(_state.value.activeWorkload, _state.value.lastEvictionReason)
+        if (_state.value.isBusy) {
+            val running = _state.value.busyTaskLabel ?: _state.value.activeWorkload.label
+            return@withLock Result.failure(
+                IllegalStateException("NPU 890 is busy with '$running'. Wait for it to finish or tap Stop first.")
+            )
+        }
+        acquireInternal(requested, isBusy = false, busyTaskLabel = null)
+    }
+
+    private suspend fun acquireInternal(
+        requested: WorkloadKind,
+        isBusy: Boolean,
+        busyTaskLabel: String?
+    ): Result<ArbiterState> {
+        val current = readSystemState(_state.value.activeWorkload, isBusy, busyTaskLabel, _state.value.lastEvictionReason)
 
         if (current.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
             return Result.failure(
@@ -79,39 +133,44 @@ class ResourceArbiter(private val context: Context) {
             when (current.activeWorkload) {
                 WorkloadKind.VISION_NPU -> {
                     onEvictVision?.invoke()
-                    evictionNote = "Unloaded Vision NPU to free memory for LLM"
+                    evictionNote = "Auto-unloaded Vision NPU to free memory for LLM"
                 }
                 WorkloadKind.LLM_ENGINE -> {
                     onEvictLlm?.invoke()
-                    evictionNote = "Unloaded LLM to free memory for Vision NPU"
+                    evictionNote = "Auto-unloaded LLM to free memory for Vision NPU"
                 }
                 WorkloadKind.NONE -> Unit
             }
+            HyperLog.i("Arbiter", evictionNote ?: "Switched workload")
         }
 
-        val updated = readSystemState(requested, evictionNote ?: current.lastEvictionReason)
+        idleUnloadJob?.cancel()
+        val updated = readSystemState(requested, isBusy, busyTaskLabel, evictionNote ?: current.lastEvictionReason)
         _state.value = updated
-        HyperLog.i("Arbiter", "Acquired ${requested.label} | RAM=${updated.availableRamMb}MB | Thermal=${updated.thermalLabel}")
-        scheduleIdleUnload(requested)
-        Result.success(updated)
+        HyperLog.i("Arbiter", "Acquired ${requested.label} (task=${busyTaskLabel ?: "idle"}) | RAM=${updated.availableRamMb}MB")
+        if (!isBusy) scheduleIdleUnload(requested)
+        return Result.success(updated)
     }
 
     fun touchActivity() {
-        val active = _state.value.activeWorkload
-        if (active != WorkloadKind.NONE) {
-            scheduleIdleUnload(active)
+        val st = _state.value
+        if (st.activeWorkload != WorkloadKind.NONE && !st.isBusy) {
+            scheduleIdleUnload(st.activeWorkload)
         }
     }
 
     suspend fun releaseAll(reason: String? = "Idle timeout") = mutex.withLock {
+        if (_state.value.isBusy) return@withLock
         idleUnloadJob?.cancel()
         onEvictVision?.invoke()
         onEvictLlm?.invoke()
-        _state.value = readSystemState(WorkloadKind.NONE, reason)
+        _state.value = readSystemState(WorkloadKind.NONE, false, null, reason)
+        HyperLog.i("Arbiter", "Released all models ($reason)")
     }
 
     fun refreshMetrics(): ArbiterState {
-        val updated = readSystemState(_state.value.activeWorkload, _state.value.lastEvictionReason)
+        val st = _state.value
+        val updated = readSystemState(st.activeWorkload, st.isBusy, st.busyTaskLabel, st.lastEvictionReason)
         _state.value = updated
         return updated
     }
@@ -125,7 +184,12 @@ class ResourceArbiter(private val context: Context) {
         }
     }
 
-    private fun readSystemState(active: WorkloadKind, evictionReason: String?): ArbiterState {
+    private fun readSystemState(
+        active: WorkloadKind,
+        isBusy: Boolean,
+        busyTaskLabel: String?,
+        evictionReason: String?
+    ): ArbiterState {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
@@ -150,6 +214,8 @@ class ResourceArbiter(private val context: Context) {
         val mbDivisor = 1024L * 1024L
         return ArbiterState(
             activeWorkload = active,
+            isBusy = isBusy,
+            busyTaskLabel = busyTaskLabel,
             availableRamMb = memInfo.availMem / mbDivisor,
             totalRamMb = memInfo.totalMem / mbDivisor,
             lowMemory = memInfo.lowMemory,

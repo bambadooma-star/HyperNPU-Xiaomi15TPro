@@ -2,9 +2,13 @@ package com.hypernpu.ai.llm
 
 import android.content.Context
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.MessageCallback
 import com.hypernpu.ai.core.logging.HyperLog
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -14,8 +18,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * LiteRT-LM backend supporting strict NPU-Only mode (no GPU/CPU fallback)
- * as well as automatic NPU -> GPU -> CPU routing.
+ * LiteRT-LM backend supporting:
+ * - Real-time token streaming via MessageCallback (no SendChannel ABI issues)
+ * - Native cancelProcess() stop support
+ * - Strict NPU-Only mode (no GPU/CPU fallback) or NPU -> GPU -> CPU routing
  */
 class LiteRtLmBackend(private val context: Context) : LlmEngine {
 
@@ -25,7 +31,13 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
     private var loadedWithNpuOnly: Boolean = false
     private var activeBackend: String = "LiteRT-LM (Unloaded)"
 
-    override var npuOnlyMode: Boolean = false
+    @Volatile
+    private var activeConversation: Conversation? = null
+
+    @Volatile
+    private var cancelled: Boolean = false
+
+    override var npuOnlyMode: Boolean = true
 
     override val backendName: String
         get() = activeBackend
@@ -62,7 +74,7 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
                         activeBackend = "NPU-Only Blocked (No MT6991 NPU graph)"
                         HyperLog.e("LLM", "NPU-Only mode rejected GPU/CPU fallback", err)
                         throw IllegalStateException(
-                            "NPU-Only mode is ON: this .litertlm lacks a precompiled MT6991 NPU graph (GPU/CPU fallback blocked). Turn NPU-Only OFF to run on Immortalis-G925 GPU.",
+                            "NPU-Only mode is ON: this .litertlm lacks a precompiled MT6991 NPU graph (GPU/CPU fallback blocked).",
                             err
                         )
                     }
@@ -125,32 +137,84 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
     }
 
     override fun generateStream(prompt: String): Flow<String> = flow {
-        val currentEngine = engine ?: error("LLM engine not loaded")
-        currentEngine.createConversation().use { conversation ->
-            conversation.sendMessageAsync(prompt).collect { chunk ->
-                emit(chunk.toString())
-            }
-        }
+        val res = generateStreaming(prompt) {}
+        emit(res.getOrThrow())
     }.flowOn(Dispatchers.IO)
 
-    override suspend fun generateOnce(prompt: String): Result<String> = withContext(Dispatchers.IO) {
+    override suspend fun generateStreaming(
+        prompt: String,
+        onToken: (String) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
         val currentEngine = engine ?: return@withContext Result.failure(IllegalStateException("LLM engine not loaded"))
         val t0 = System.currentTimeMillis()
-        runCatching {
-            HyperLog.i("LLM", "Starting generation on $activeBackend...")
-            val reply = currentEngine.createConversation().use { conversation ->
-                conversation.sendMessage(prompt).toString()
-            }
+        cancelled = false
+        val deferred = CompletableDeferred<String>()
+        val sb = StringBuilder()
+        var conv: Conversation? = null
+
+        try {
+            HyperLog.i("LLM", "Starting streaming generation on $activeBackend...")
+            conv = currentEngine.createConversation()
+            activeConversation = conv
+
+            conv.sendMessageAsync(prompt, object : MessageCallback {
+                override fun onMessage(message: Message) {
+                    if (cancelled) return
+                    val chunk = message.toString()
+                    if (chunk.isNotEmpty()) {
+                        sb.append(chunk)
+                        onToken(sb.toString())
+                    }
+                }
+
+                override fun onDone() {
+                    deferred.complete(sb.toString())
+                }
+
+                override fun onError(throwable: Throwable) {
+                    if (cancelled) {
+                        val partial = sb.toString().trimEnd()
+                        val stopped = if (partial.isEmpty()) "[Stopped]" else "$partial\n\n[Stopped]"
+                        deferred.complete(stopped)
+                    } else {
+                        deferred.completeExceptionally(throwable)
+                    }
+                }
+            })
+
+            val finalReply = deferred.await()
             val dt = System.currentTimeMillis() - t0
-            HyperLog.i("LLM", "Generated ${reply.length} chars on $activeBackend in ${dt}ms")
-            reply
-        }.onFailure { err ->
-            HyperLog.e("LLM", "Generation failed on $activeBackend", err)
+            HyperLog.i("LLM", "Generated ${finalReply.length} chars on $activeBackend in ${dt}ms (cancelled=$cancelled)")
+            Result.success(finalReply)
+        } catch (t: Throwable) {
+            if (cancelled) {
+                val partial = sb.toString().trimEnd()
+                val stopped = if (partial.isEmpty()) "[Stopped]" else "$partial\n\n[Stopped]"
+                Result.success(stopped)
+            } else {
+                HyperLog.e("LLM", "Streaming generation failed on $activeBackend", t)
+                Result.failure(t)
+            }
+        } finally {
+            activeConversation = null
+            runCatching { conv?.close() }
+        }
+    }
+
+    override suspend fun generateOnce(prompt: String): Result<String> = generateStreaming(prompt) {}
+
+    override fun cancelGeneration() {
+        cancelled = true
+        val conv = activeConversation
+        if (conv != null) {
+            HyperLog.i("LLM", "Cancelling active NPU/GPU generation...")
+            runCatching { conv.cancelProcess() }
         }
     }
 
     override suspend fun unload() = mutex.withLock {
         withContext(Dispatchers.IO) {
+            cancelGeneration()
             runCatching { engine?.close() }
             engine = null
             loadedModelPath = null

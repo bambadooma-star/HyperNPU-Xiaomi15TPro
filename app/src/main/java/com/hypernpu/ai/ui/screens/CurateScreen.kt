@@ -28,12 +28,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import com.hypernpu.ai.vision.DateRangeFilter
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -64,6 +66,7 @@ fun CurateScreen(
     val progress by curationEngine.progress.collectAsState()
     val scope = rememberCoroutineScope()
     var bottomPercent by remember { mutableFloatStateOf(20f) }
+    var dateFilter by remember { mutableStateOf(DateRangeFilter.ALL) }
     var candidates by remember { mutableStateOf<List<CurationCandidate>>(emptyList()) }
     var summaryLine by remember { mutableStateOf("Tap Scan Gallery to detect blurry, pocket-dark, and burst-duplicate shots.") }
 
@@ -113,6 +116,16 @@ fun CurateScreen(
                     valueRange = 5f..50f,
                     steps = 8
                 )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DateRangeFilter.entries.forEach { f ->
+                        FilterChip(
+                            selected = dateFilter == f,
+                            onClick = { dateFilter = f },
+                            label = { Text(f.label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
                 Text(
                     summaryLine,
                     style = MaterialTheme.typography.bodySmall,
@@ -128,7 +141,10 @@ fun CurateScreen(
                                 return@Button
                             }
                             scope.launch {
-                                val res = curationEngine.scanGallery(bottomPercent = bottomPercent.roundToInt())
+                                val res = curationEngine.scanGallery(
+                                    bottomPercent = bottomPercent.roundToInt(),
+                                    dateFilter = dateFilter
+                                )
                                 res.fold(
                                     onSuccess = { r ->
                                         candidates = r.flagged
@@ -146,6 +162,14 @@ fun CurateScreen(
                     }
 
                     val selectedCount = candidates.count { it.selectedForTrash }
+                    if (candidates.isNotEmpty()) {
+                        androidx.compose.material3.OutlinedButton(onClick = {
+                            val selectAll = selectedCount < candidates.size
+                            candidates = candidates.map { it.copy(selectedForTrash = selectAll) }
+                        }) {
+                            Text(if (selectedCount < candidates.size) "All" else "None", maxLines = 1, softWrap = false)
+                        }
+                    }
                     if (selectedCount > 0) {
                         Button(
                             colors = ButtonDefaults.buttonColors(containerColor = CoralAlert),

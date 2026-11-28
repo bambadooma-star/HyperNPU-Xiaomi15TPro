@@ -70,20 +70,24 @@ class SmartCurationEngine(
 
     suspend fun scanGallery(
         bottomPercent: Int = 20,
-        maxPhotosToScan: Int = 400
+        maxPhotosToScan: Int = 400,
+        dateFilter: DateRangeFilter = DateRangeFilter.ALL
     ): Result<CurationResult> = withContext(Dispatchers.IO) {
-        val acquired = arbiter.acquireWorkload(WorkloadKind.VISION_NPU)
-        if (acquired.isFailure) {
-            return@withContext Result.failure(acquired.exceptionOrNull()!!)
+        arbiter.withExclusiveWorkload(WorkloadKind.VISION_NPU, "Gallery Curation") {
+            scanGalleryInternal(bottomPercent, maxPhotosToScan, dateFilter)
         }
+    }
 
+    private suspend fun scanGalleryInternal(
+        bottomPercent: Int,
+        maxPhotosToScan: Int,
+        dateFilter: DateRangeFilter
+    ): CurationResult {
         val backendLabel = visionEngine.ensureLoaded()
-        val mediaItems = queryRecentImages(maxPhotosToScan)
+        val mediaItems = queryRecentImages(maxPhotosToScan, dateFilter)
         if (mediaItems.isEmpty()) {
             _progress.value = CurationScanProgress(isScanning = false, stageLabel = "No photos found")
-            return@withContext Result.success(
-                CurationResult(0, emptyList(), 0, 0L, backendLabel)
-            )
+            return CurationResult(0, emptyList(), 0, 0L, backendLabel)
         }
 
         _progress.value = CurationScanProgress(
@@ -189,14 +193,12 @@ class SmartCurationEngine(
             backendLabel = backendLabel
         )
 
-        Result.success(
-            CurationResult(
-                totalScanned = analyzed.size,
-                flagged = flagged,
-                burstDuplicatesCount = burstDuplicateIds.size,
-                reclaimableBytes = reclaimable,
-                backendUsed = backendLabel
-            )
+        return CurationResult(
+            totalScanned = analyzed.size,
+            flagged = flagged,
+            burstDuplicatesCount = burstDuplicateIds.size,
+            reclaimableBytes = reclaimable,
+            backendUsed = backendLabel
         )
     }
 
@@ -209,7 +211,7 @@ class SmartCurationEngine(
         }
     }
 
-    private fun queryRecentImages(limit: Int): List<MediaItem> {
+    private fun queryRecentImages(limit: Int, dateFilter: DateRangeFilter = DateRangeFilter.ALL): List<MediaItem> {
         val items = mutableListOf<MediaItem>()
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
@@ -220,12 +222,15 @@ class SmartCurationEngine(
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT
         )
+        val minTs = dateFilter.minTimestampMillis()
+        val selection = if (minTs != null) "${MediaStore.Images.Media.DATE_TAKEN} >= ?" else null
+        val selectionArgs = if (minTs != null) arrayOf(minTs.toString()) else null
         val sort = "${MediaStore.Images.Media.DATE_TAKEN} DESC"
         context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             projection,
-            null,
-            null,
+            selection,
+            selectionArgs,
             sort
         )?.use { c ->
             val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)

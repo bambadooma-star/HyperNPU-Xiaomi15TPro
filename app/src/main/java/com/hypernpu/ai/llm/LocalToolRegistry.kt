@@ -19,6 +19,19 @@ data class ToolCallPayload(
     val reply: String = ""
 )
 
+enum class ThinkingLevel(val label: String, val instruction: String) {
+    LOW("LOW", "Answer directly and fast with minimal reasoning."),
+    MID("MID", "Think briefly through the key facts before answering clearly."),
+    HIGH("HIGH", "Think deeply step-by-step, verify details and edge cases, and provide a well-structured answer.")
+}
+
+enum class OutputLength(val label: String, val instruction: String) {
+    AUTO("Auto", "Automatically choose the ideal response length for the question."),
+    SHORT("Lines", "Keep the answer very short: 3 to 5 lines maximum."),
+    MEDIUM("Medium", "Write a medium-length answer: 1 to 2 clear paragraphs."),
+    LONG("Pages", "Write a comprehensive, in-depth multi-section answer (equivalent to 1-2 pages with headings and details).")
+}
+
 data class AssistantTurnResult(
     val replyText: String,
     val executedTool: String? = null,
@@ -26,7 +39,7 @@ data class AssistantTurnResult(
 )
 
 /**
- * Module D: Conversational Orchestrator with Live Internet RAG + Local Diagnostics + Strict NPU-Only Support.
+ * Module D: Conversational Orchestrator with Live Internet RAG + Local Diagnostics + Streaming & Cancel.
  */
 class LocalToolRegistry(
     private val arbiter: ResourceArbiter,
@@ -38,29 +51,36 @@ class LocalToolRegistry(
     private val webSearchEngine: WebSearchEngine
 ) {
 
+    fun cancelActivePrompt() {
+        llmEngine.cancelGeneration()
+    }
+
     suspend fun handleUserPrompt(
         userMessage: String,
         webEnabled: Boolean = true,
-        npuOnly: Boolean = false
+        npuOnly: Boolean = false,
+        thinkingLevel: ThinkingLevel = ThinkingLevel.MID,
+        outputLength: OutputLength = OutputLength.AUTO,
+        history: List<Pair<String, String>> = emptyList(),
+        onPartialUpdate: (String) -> Unit = {}
     ): AssistantTurnResult {
         val t0 = System.currentTimeMillis()
         val isHebrew = userMessage.any { it in '\u0590'..'\u05FF' }
         val lower = userMessage.lowercase()
         llmEngine.npuOnlyMode = npuOnly
-        HyperLog.i("Chat", "Prompt (${if (isHebrew) "HE" else "EN"}, web=$webEnabled, npuOnly=$npuOnly): $userMessage")
+        HyperLog.i("Chat", "Prompt (${if (isHebrew) "HE" else "EN"}, web=$webEnabled, npuOnly=$npuOnly, think=${thinkingLevel.label}, out=${outputLength.label}): $userMessage")
 
-        // 1. Direct gallery/model tools
         val directTool = routeDeterministically(userMessage)
         if (directTool.tool in listOf("curate_gallery", "search_gallery", "model_status")) {
             return executeToolCall(directTool, isHebrew)
         }
 
-        // 2. Gather live grounded context (Date/Time + Diagnostics + News/Web)
         val liveDate = webSearchEngine.getLiveDateTimeContext()
         val isNewsQuery = lower.contains("חדשות") || lower.contains("news") || lower.contains("עדכונ") || lower.contains("מה חדש")
         val isDateQuery = lower.contains("איזה יום") || lower.contains("מה התאריך") || lower.contains("מה השעה") ||
-            lower.contains("what day") || lower.contains("what date") || lower.contains("what time")
-        val isPhoneQuery = directTool.tool == "run_diagnostics" || lower.contains("מצב הטלפון") || lower.contains("phone status")
+            lower.contains("what day") || lower.contains("what date") || lower.contains("what time") || lower == "תאריך"
+        val isPhoneQuery = directTool.tool == "run_diagnostics" || lower.contains("מצב הטלפון") ||
+            lower.contains("מצב טלפון") || lower.contains("phone status")
 
         val contextBlocks = mutableListOf("Current Date/Time: $liveDate")
         var fallbackLiveText: String? = null
@@ -82,7 +102,7 @@ class LocalToolRegistry(
         }
 
         if (webEnabled && isNewsQuery) {
-            val headlines = webSearchEngine.fetchTopNews(hebrew = isHebrew, limit = 7)
+            val headlines = webSearchEngine.fetchTopNews(hebrew = isHebrew, limit = 6)
             if (headlines.isNotEmpty()) {
                 val joined = headlines.mapIndexed { i, h -> "${i + 1}. $h" }.joinToString("\n")
                 contextBlocks += "Live Top News Headlines:\n$joined"
@@ -97,37 +117,37 @@ class LocalToolRegistry(
             }
         }
 
-        // 3. Run on-device LLM with grounded live context (if installed)
         val bestLlm = modelRepository.getBestInstalledLlmModel()
         if (bestLlm != null) {
-            val acquired = arbiter.acquireWorkload(WorkloadKind.LLM_ENGINE)
-            if (acquired.isFailure) {
-                val msg = acquired.exceptionOrNull()?.message ?: "Resource arbiter busy"
-                HyperLog.w("Chat", "Arbiter blocked LLM: $msg")
-                return AssistantTurnResult(fallbackLiveText ?: msg, executedTool = "Arbiter Guard")
+            val exclusiveRes = arbiter.withExclusiveWorkload(WorkloadKind.LLM_ENGINE, "NPU Chat") {
+                val loadRes = if (!llmEngine.isLoaded()) llmEngine.load(bestLlm.localPath) else Result.success(Unit)
+                if (loadRes.isFailure) {
+                    throw loadRes.exceptionOrNull() ?: IllegalStateException("Model load failed")
+                }
+
+                val groundedPrompt = buildString {
+                    appendLine("You are HyperNPU, an intelligent on-device AI assistant with live internet & phone telemetry access.")
+                    appendLine("Use ONLY the verified live context below when answering about date, news, or phone status.")
+                    appendLine("Thinking depth (${thinkingLevel.label}): ${thinkingLevel.instruction}")
+                    appendLine("Output length (${outputLength.label}): ${outputLength.instruction}")
+                    if (isHebrew) appendLine("Reply in natural, clear Hebrew (or concise English if technical).")
+                    if (history.isNotEmpty()) {
+                        appendLine("\n[RECENT CONVERSATION]")
+                        history.takeLast(3).forEach { (role, text) ->
+                            appendLine("$role: ${text.take(240)}")
+                        }
+                    }
+                    appendLine("\n[LIVE CONTEXT]")
+                    contextBlocks.forEach { appendLine(it) }
+                    appendLine("[/LIVE CONTEXT]")
+                    appendLine("User: $userMessage")
+                }
+
+                llmEngine.generateStreaming(groundedPrompt, onPartialUpdate).getOrThrow()
             }
 
-            val loadRes = if (!llmEngine.isLoaded()) llmEngine.load(bestLlm.localPath) else Result.success(Unit)
-            if (loadRes.isFailure) {
-                val err = loadRes.exceptionOrNull()?.message ?: "Model load failed"
-                val combined = if (fallbackLiveText != null) "$fallbackLiveText\n\n[$err]" else err
-                return AssistantTurnResult(combined, executedTool = llmEngine.backendName)
-            }
-
-            val groundedPrompt = buildString {
-                appendLine("You are HyperNPU, an intelligent on-device AI assistant with live internet & phone telemetry access.")
-                appendLine("Use ONLY the verified live context below when answering about date, news, weather, or phone status. Be concise and helpful.")
-                if (isHebrew) appendLine("Reply in natural, clear Hebrew (or concise English if technical).")
-                appendLine()
-                appendLine("[LIVE CONTEXT]")
-                contextBlocks.forEach { appendLine(it) }
-                appendLine("[/LIVE CONTEXT]")
-                appendLine("User: $userMessage")
-            }
-
-            val genRes = llmEngine.generateOnce(groundedPrompt)
             val dt = System.currentTimeMillis() - t0
-            return genRes.fold(
+            return exclusiveRes.fold(
                 onSuccess = { text ->
                     val cleaned = text.trim().ifBlank { fallbackLiveText ?: "(Empty model output)" }
                     HyperLog.i("Chat", "LLM replied in ${dt}ms via ${llmEngine.backendName}")
@@ -137,16 +157,16 @@ class LocalToolRegistry(
                     )
                 },
                 onFailure = { err ->
-                    HyperLog.e("Chat", "LLM generation failed", err)
+                    HyperLog.e("Chat", "LLM blocked or failed", err)
+                    val msg = err.message ?: "Generation error"
                     AssistantTurnResult(
-                        replyText = fallbackLiveText ?: "Generation error: ${err.message}",
-                        executedTool = "Live Fallback (${err.message})"
+                        replyText = if (fallbackLiveText != null) "$fallbackLiveText\n\n[$msg]" else msg,
+                        executedTool = llmEngine.backendName
                     )
                 }
             )
         }
 
-        // 4. No LLM installed: return live web/news/date/phone result directly
         val dt = System.currentTimeMillis() - t0
         if (fallbackLiveText != null) {
             return AssistantTurnResult(fallbackLiveText, executedTool = "Live Web/System • ${dt}ms")

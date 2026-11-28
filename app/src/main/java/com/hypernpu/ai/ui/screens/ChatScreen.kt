@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -18,6 +19,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -39,14 +43,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.hypernpu.ai.core.models.AcceleratorTarget
 import com.hypernpu.ai.core.models.ModelRepository
 import com.hypernpu.ai.llm.LlmEngine
 import com.hypernpu.ai.llm.LocalToolRegistry
+import com.hypernpu.ai.llm.OutputLength
+import com.hypernpu.ai.llm.ThinkingLevel
 import com.hypernpu.ai.ui.theme.AmberWarn
+import com.hypernpu.ai.ui.theme.CoralAlert
 import com.hypernpu.ai.ui.theme.EmeraldOk
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 data class ChatBubble(
@@ -67,6 +78,7 @@ fun ChatScreen(
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val clipboard = LocalClipboardManager.current
     val statuses by modelRepository.statuses.collectAsState()
     val selectedLlmId by modelRepository.selectedLlmId.collectAsState()
 
@@ -76,22 +88,23 @@ fun ChatScreen(
 
     var input by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
+    var activeJob by remember { mutableStateOf<Job?>(null) }
     var webEnabled by remember { mutableStateOf(true) }
-    var npuOnly by remember { mutableStateOf(false) }
+    var npuOnly by remember { mutableStateOf(true) }
+    var thinkingLevel by remember { mutableStateOf(ThinkingLevel.MID) }
+    var outputLength by remember { mutableStateOf(OutputLength.AUTO) }
     var currentBackend by remember { mutableStateOf(llmEngine.backendName) }
-    var messages by remember {
-        mutableStateOf(
-            listOf(
-                ChatBubble(
-                    id = 1L,
-                    isUser = false,
-                    text = "HyperNPU Assistant ready (Live Web + Phone Telemetry). Ask anything in Hebrew or English!"
-                )
-            )
+
+    val initialBubble = remember {
+        ChatBubble(
+            id = 1L,
+            isUser = false,
+            text = "HyperNPU Assistant ready (Live Web + Phone Telemetry). Ask anything in Hebrew or English!"
         )
     }
+    var messages by remember { mutableStateOf(listOf(initialBubble)) }
 
-    LaunchedEffect(messages.size) {
+    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
@@ -102,24 +115,44 @@ fun ChatScreen(
         if (trimmed.isEmpty() || isBusy) return
         isBusy = true
         input = ""
+        val history = messages.filter { it.id != 1L }.takeLast(6).map {
+            (if (it.isUser) "User" else "Assistant") to it.text
+        }
         val userMsg = ChatBubble(System.nanoTime(), isUser = true, text = trimmed)
-        messages = messages + userMsg
+        val streamingId = System.nanoTime() + 1L
+        val placeholderAi = ChatBubble(streamingId, isUser = false, text = "Thinking...", toolBadge = "Streaming...")
+        messages = messages + userMsg + placeholderAi
 
-        scope.launch {
+        activeJob = scope.launch {
             val result = toolRegistry.handleUserPrompt(
                 userMessage = trimmed,
                 webEnabled = webEnabled,
-                npuOnly = npuOnly
+                npuOnly = npuOnly,
+                thinkingLevel = thinkingLevel,
+                outputLength = outputLength,
+                history = history,
+                onPartialUpdate = { partial ->
+                    messages = messages.map {
+                        if (it.id == streamingId) it.copy(text = partial) else it
+                    }
+                }
             )
             currentBackend = llmEngine.backendName
-            messages = messages + ChatBubble(
-                id = System.nanoTime(),
-                isUser = false,
-                text = result.replyText,
-                toolBadge = result.executedTool
-            )
+            messages = messages.map {
+                if (it.id == streamingId) {
+                    it.copy(text = result.replyText, toolBadge = result.executedTool)
+                } else it
+            }
             isBusy = false
+            activeJob = null
         }
+    }
+
+    fun stopGeneration() {
+        toolRegistry.cancelActivePrompt()
+        activeJob?.cancel()
+        activeJob = null
+        isBusy = false
     }
 
     Column(
@@ -128,7 +161,6 @@ fun ChatScreen(
             .imePadding()
             .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
-        // Active Model Banner + Web & NPU-Only Toggles
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
             modifier = Modifier.fillMaxWidth()
@@ -152,11 +184,19 @@ fun ChatScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    OutlinedButton(onClick = onOpenModelManager) {
-                        Text("Switch", maxLines = 1, softWrap = false)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { if (!isBusy) messages = listOf(initialBubble) },
+                            enabled = !isBusy
+                        ) {
+                            Icon(Icons.Default.DeleteSweep, contentDescription = "Clear Chat")
+                        }
+                        OutlinedButton(onClick = onOpenModelManager) {
+                            Text("Switch", maxLines = 1, softWrap = false)
+                        }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
                         selected = webEnabled,
                         onClick = { webEnabled = !webEnabled },
@@ -166,6 +206,22 @@ fun ChatScreen(
                         selected = npuOnly,
                         onClick = { npuOnly = !npuOnly },
                         label = { Text(if (npuOnly) "NPU Only: ON" else "NPU Only: OFF", style = MaterialTheme.typography.labelSmall) }
+                    )
+                    FilterChip(
+                        selected = thinkingLevel != ThinkingLevel.LOW,
+                        onClick = {
+                            val entries = ThinkingLevel.entries
+                            thinkingLevel = entries[(entries.indexOf(thinkingLevel) + 1) % entries.size]
+                        },
+                        label = { Text("Think: ${thinkingLevel.label}", style = MaterialTheme.typography.labelSmall) }
+                    )
+                    FilterChip(
+                        selected = outputLength != OutputLength.AUTO,
+                        onClick = {
+                            val entries = OutputLength.entries
+                            outputLength = entries[(entries.indexOf(outputLength) + 1) % entries.size]
+                        },
+                        label = { Text("Out: ${outputLength.label}", style = MaterialTheme.typography.labelSmall) }
                     )
                 }
             }
@@ -178,14 +234,15 @@ fun ChatScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             listOf(
-                "חדשות היום" to "תעשה לי סיכום חדשות היום",
-                "איזה יום היום?" to "איזה יום היום?",
-                "מצב הטלפון" to "מה מצב הטלפון?",
-                "בדוק סוללה" to "בדוק סוללה וטמפרטורה"
+                "חדשות" to "תעשה לי סיכום חדשות היום",
+                "תאריך" to "איזה יום היום?",
+                "מצב טלפון" to "מה מצב הטלפון?",
+                "סוללה" to "בדוק סוללה וטמפרטורה"
             ).forEach { (label, prompt) ->
                 AssistChip(
                     onClick = { send(prompt) },
-                    label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                    enabled = !isBusy,
+                    label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) }
                 )
             }
         }
@@ -208,12 +265,30 @@ fun ChatScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(Modifier.padding(12.dp)) {
-                        Text(
-                            text = if (msg.isUser) "You" else "HyperNPU",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (msg.isUser) "You" else "HyperNPU",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (!msg.isUser && msg.text.isNotBlank()) {
+                                IconButton(
+                                    onClick = { clipboard.setText(AnnotatedString(msg.text)) },
+                                    modifier = Modifier.size(20.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.ContentCopy,
+                                        contentDescription = "Copy",
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
                         msg.toolBadge?.let {
                             Text(
                                 text = it,
@@ -242,14 +317,25 @@ fun ChatScreen(
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                placeholder = { Text(if (isBusy) "Thinking..." else "Ask HyperNPU (EN / עברית)...") },
+                placeholder = { Text(if (isBusy) "Generating (tap Stop to cancel)..." else "Ask HyperNPU (EN / עברית)...") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = { send(input) }),
                 modifier = Modifier.weight(1f)
             )
-            IconButton(onClick = { send(input) }, enabled = !isBusy) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send")
+            if (isBusy) {
+                IconButton(onClick = { stopGeneration() }) {
+                    Icon(
+                        imageVector = Icons.Default.StopCircle,
+                        contentDescription = "Stop",
+                        tint = CoralAlert,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+            } else {
+                IconButton(onClick = { send(input) }) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send")
+                }
             }
         }
     }

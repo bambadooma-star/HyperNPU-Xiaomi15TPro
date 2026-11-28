@@ -97,6 +97,13 @@ class VectorStore(context: Context) :
         return ids
     }
 
+    fun deleteByIds(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        val placeholders = ids.joinToString(",") { "?" }
+        val args = ids.map { it.toString() }.toTypedArray()
+        writableDatabase.delete(TABLE_PHOTOS, "media_id IN ($placeholders)", args)
+    }
+
     fun searchTopK(queryEmbedding: FloatArray, limit: Int = 30): List<ScoredPhoto> {
         val results = mutableListOf<ScoredPhoto>()
         readableDatabase.rawQuery("SELECT * FROM $TABLE_PHOTOS", null).use { c ->

@@ -2,14 +2,18 @@ package com.hypernpu.ai.rag
 
 import android.content.ContentUris
 import android.content.Context
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 import com.hypernpu.ai.core.arbiter.ResourceArbiter
 import com.hypernpu.ai.core.arbiter.WorkloadKind
 import com.hypernpu.ai.core.logging.HyperLog
 import com.hypernpu.ai.core.models.ModelRepository
 import com.hypernpu.ai.core.models.ModelRole
+import com.hypernpu.ai.vision.DateRangeFilter
 import com.hypernpu.ai.vision.NpuVisionEngine
 import com.hypernpu.ai.vision.TechnicalQualityAnalyzer
 import kotlinx.coroutines.Dispatchers
@@ -36,15 +40,22 @@ class VisualRagEngine(
     private val vectorStore: VectorStore
 ) {
 
-    suspend fun indexNewPhotos(maxNew: Int = 500): Result<Int> = withContext(Dispatchers.IO) {
-        val acquired = arbiter.acquireWorkload(WorkloadKind.VISION_NPU)
-        if (acquired.isFailure) return@withContext Result.failure(acquired.exceptionOrNull()!!)
+    suspend fun indexNewPhotos(
+        maxNew: Int = 500,
+        dateFilter: DateRangeFilter = DateRangeFilter.ALL
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        arbiter.withExclusiveWorkload(WorkloadKind.VISION_NPU, "Gallery Indexing") {
+            indexNewPhotosInternal(maxNew, dateFilter)
+        }
+    }
+
+    private suspend fun indexNewPhotosInternal(maxNew: Int, dateFilter: DateRangeFilter): Int {
 
         val backend = visionEngine.ensureLoaded()
         val existingIds = vectorStore.getIndexedIds()
         var newlyIndexed = 0
         var totalCursor = 0
-        HyperLog.i("RAG", "Starting VisualRAG indexing (backend=$backend, alreadyIndexed=${existingIds.size})")
+        HyperLog.i("RAG", "Starting VisualRAG indexing (backend=$backend, filter=${dateFilter.label}, alreadyIndexed=${existingIds.size})")
 
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
@@ -55,11 +66,14 @@ class VisualRagEngine(
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT
         )
+        val minTs = dateFilter.minTimestampMillis()
+        val selection = if (minTs != null) "${MediaStore.Images.Media.DATE_TAKEN} >= ?" else null
+        val selectionArgs = if (minTs != null) arrayOf(minTs.toString()) else null
         context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             projection,
-            null,
-            null,
+            selection,
+            selectionArgs,
             "${MediaStore.Images.Media.DATE_TAKEN} DESC"
         )?.use { c ->
             val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
@@ -113,7 +127,7 @@ class VisualRagEngine(
             }
         }
         HyperLog.i("RAG", "Indexed $newlyIndexed new photos (cursorSeen=$totalCursor, totalDB=${vectorStore.getIndexedCount()})")
-        Result.success(newlyIndexed)
+        return newlyIndexed
     }
 
     suspend fun search(query: String, limit: Int = 30): SearchResponse = withContext(Dispatchers.IO) {
@@ -135,6 +149,17 @@ class VisualRagEngine(
     }
 
     fun getIndexedCount(): Int = vectorStore.getIndexedCount()
+
+    fun removeFromIndex(ids: Collection<Long>) = vectorStore.deleteByIds(ids)
+
+    fun buildTrashIntentSender(uris: List<Uri>): IntentSender {
+        require(uris.isNotEmpty()) { "No URIs selected for Trash" }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            MediaStore.createTrashRequest(context.contentResolver, uris, true).intentSender
+        } else {
+            throw UnsupportedOperationException("MediaStore.createTrashRequest requires Android 11+ (API 30)")
+        }
+    }
 
     private fun decodeScaled(uri: android.net.Uri, maxPx: Int): Bitmap? {
         return runCatching {
