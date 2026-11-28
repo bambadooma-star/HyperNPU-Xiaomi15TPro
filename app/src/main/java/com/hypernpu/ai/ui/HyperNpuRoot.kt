@@ -267,6 +267,7 @@ fun HyperNpuRoot(container: AppContainer) {
                         modelRepository = container.modelRepository,
                         llmEngine = container.llmEngine,
                         chatHistoryStore = container.chatHistoryStore,
+                        appScope = container.appScope,
                         onOpenModelManager = { showModelSheet = true },
                         onNavigateTab = { tab ->
                             selectedTab = when (tab) {

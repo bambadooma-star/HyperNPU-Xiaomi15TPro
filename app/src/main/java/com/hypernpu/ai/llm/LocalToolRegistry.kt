@@ -26,8 +26,8 @@ enum class ThinkingLevel(
     val instruction: String
 ) {
     LOW("LOW", false, 0, "Answer directly and fast with minimal reasoning."),
-    MID("MID", true, 256, "Think briefly through the key facts before answering clearly."),
-    HIGH("HIGH", true, 1024, "Think deeply step-by-step, verify details and edge cases, and provide a well-structured answer.")
+    MID("MID", true, 192, "Think briefly through the key facts before answering clearly."),
+    HIGH("HIGH", true, 512, "Think deeply step-by-step, verify details and edge cases, and provide a well-structured answer.")
 }
 
 enum class OutputLength(val label: String, val maxTokens: Int?, val instruction: String) {

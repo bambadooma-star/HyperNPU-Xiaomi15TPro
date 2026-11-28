@@ -74,6 +74,7 @@ import com.hypernpu.ai.llm.ThinkingLevel
 import com.hypernpu.ai.ui.theme.AmberWarn
 import com.hypernpu.ai.ui.theme.CoralAlert
 import com.hypernpu.ai.ui.theme.EmeraldOk
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -95,10 +96,10 @@ fun ChatScreen(
     modelRepository: ModelRepository,
     llmEngine: LlmEngine,
     chatHistoryStore: ChatHistoryStore,
+    appScope: CoroutineScope,
     onOpenModelManager: () -> Unit,
     onNavigateTab: (String) -> Unit
 ) {
-    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
     val statuses by modelRepository.statuses.collectAsState()
@@ -143,9 +144,9 @@ fun ChatScreen(
     var settingsExpanded by remember { mutableStateOf(false) }
     var currentBackend by remember { mutableStateOf(llmEngine.backendName) }
 
-    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length, messages.lastOrNull()?.thoughtText?.length) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty() && !listState.isScrollInProgress) {
+            listState.scrollToItem(messages.lastIndex, scrollOffset = 100_000)
         }
     }
 
@@ -186,7 +187,7 @@ fun ChatScreen(
         val placeholderAi = ChatBubble(streamingId, isUser = false, text = "Thinking...", toolBadge = "Streaming...")
         messages = messages + userMsg + placeholderAi
 
-        activeJob = scope.launch {
+        activeJob = appScope.launch {
             val result = toolRegistry.handleUserPrompt(
                 userMessage = trimmed,
                 webEnabled = webEnabled,

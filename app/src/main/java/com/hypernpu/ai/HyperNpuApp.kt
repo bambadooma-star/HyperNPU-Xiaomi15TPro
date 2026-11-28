@@ -13,8 +13,12 @@ import com.hypernpu.ai.rag.VisualRagEngine
 import com.hypernpu.ai.vision.NpuVisionEngine
 import com.hypernpu.ai.vision.SmartCurationEngine
 import com.hypernpu.ai.web.WebSearchEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 class AppContainer(app: Application) {
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val arbiter = ResourceArbiter(app)
     val modelRepository = ModelRepository(app)
     val visionEngine = NpuVisionEngine(modelRepository)

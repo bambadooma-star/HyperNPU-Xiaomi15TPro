@@ -20,8 +20,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * LiteRT-LM backend supporting:
- * - Warm KV-Cache session reuse across turns (`sessionConversation`)
- * - Real-time token streaming via MessageCallback + ThinkingConfig + maxOutputToken
+ * - Fresh Conversation per turn (avoids MT6991 NPU SetCurrentStep multi-turn rollback error)
+ * - Real-time token streaming via MessageCallback + ThinkingConfig + budget-aware maxOutputToken
  * - Separate thought channel extraction (`message.channels["thought"]`)
  * - Native cancelProcess() stop support & strict NPU-Only mode
  */
@@ -34,7 +34,7 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
     private var activeBackend: String = "LiteRT-LM (Unloaded)"
 
     @Volatile
-    private var sessionConversation: Conversation? = null
+    private var activeConversation: Conversation? = null
 
     @Volatile
     private var cancelled: Boolean = false
@@ -52,8 +52,8 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
                 return@withContext Result.success(Unit)
             }
             runCatching {
-                runCatching { sessionConversation?.close() }
-                sessionConversation = null
+                runCatching { activeConversation?.close() }
+                activeConversation = null
                 engine?.close()
                 engine = null
                 loadedModelPath = null
@@ -158,11 +158,15 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
         val deferred = CompletableDeferred<Pair<String, String>>()
         val answerSb = StringBuilder()
         val thoughtSb = StringBuilder()
+        var conv: Conversation? = null
 
         try {
-            val warm = sessionConversation?.takeIf { it.isAlive }
-            val conv = warm ?: currentEngine.createConversation().also { sessionConversation = it }
-            HyperLog.i("LLM", "Streaming on $activeBackend (warmKV=${warm != null}, thinking=$enableThinking, budget=$thinkingBudget, maxOut=$maxOutputTokens)")
+            conv = currentEngine.createConversation()
+            activeConversation = conv
+
+            // Add thinkingBudget on top of maxOutputTokens so thought tokens never starve the answer!
+            val effectiveMaxOut = maxOutputTokens?.let { it + if (enableThinking) thinkingBudget else 0 }
+            HyperLog.i("LLM", "Streaming on $activeBackend (thinking=$enableThinking, budget=$thinkingBudget, maxOut=$effectiveMaxOut)")
 
             val thinkingCfg = ThinkingConfig(
                 enableThinking = enableThinking,
@@ -201,7 +205,7 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
                         }
                     }
                 },
-                maxOutputToken = maxOutputTokens,
+                maxOutputToken = effectiveMaxOut,
                 thinkingConfig = thinkingCfg
             )
 
@@ -215,7 +219,6 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
             )
             Result.success(GenerationOutput(finalAnswer, finalThought, dt, tokPerSec))
         } catch (t: Throwable) {
-            resetSession()
             if (cancelled) {
                 val dt = (System.currentTimeMillis() - t0).coerceAtLeast(50L)
                 val partial = answerSb.toString().trimEnd()
@@ -225,6 +228,9 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
                 HyperLog.e("LLM", "Streaming generation failed on $activeBackend", t)
                 Result.failure(t)
             }
+        } finally {
+            activeConversation = null
+            runCatching { conv?.close() }
         }
     }
 
@@ -232,13 +238,13 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
         generateStreaming(prompt) { _, _ -> }.map { it.answer }
 
     override fun resetSession() {
-        runCatching { sessionConversation?.close() }
-        sessionConversation = null
+        runCatching { activeConversation?.close() }
+        activeConversation = null
     }
 
     override fun cancelGeneration() {
         cancelled = true
-        val conv = sessionConversation
+        val conv = activeConversation
         if (conv != null) {
             HyperLog.i("LLM", "Cancelling active NPU/GPU generation...")
             runCatching { conv.cancelProcess() }
