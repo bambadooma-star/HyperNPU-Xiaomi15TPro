@@ -13,7 +13,7 @@ import com.hypernpu.ai.core.arbiter.WorkloadKind
 import com.hypernpu.ai.core.logging.HyperLog
 import com.hypernpu.ai.core.models.ModelRepository
 import com.hypernpu.ai.core.models.ModelRole
-import com.hypernpu.ai.vision.DateRangeFilter
+import com.hypernpu.ai.vision.DateRangeSpec
 import com.hypernpu.ai.vision.NpuVisionEngine
 import com.hypernpu.ai.vision.TechnicalQualityAnalyzer
 import kotlinx.coroutines.Dispatchers
@@ -42,20 +42,20 @@ class VisualRagEngine(
 
     suspend fun indexNewPhotos(
         maxNew: Int = 500,
-        dateFilter: DateRangeFilter = DateRangeFilter.ALL
+        dateFilter: DateRangeSpec = DateRangeSpec()
     ): Result<Int> = withContext(Dispatchers.IO) {
         arbiter.withExclusiveWorkload(WorkloadKind.VISION_NPU, "Gallery Indexing") {
             indexNewPhotosInternal(maxNew, dateFilter)
         }
     }
 
-    private suspend fun indexNewPhotosInternal(maxNew: Int, dateFilter: DateRangeFilter): Int {
+    private suspend fun indexNewPhotosInternal(maxNew: Int, dateFilter: DateRangeSpec): Int {
 
         val backend = visionEngine.ensureLoaded()
         val existingIds = vectorStore.getIndexedIds()
         var newlyIndexed = 0
         var totalCursor = 0
-        HyperLog.i("RAG", "Starting VisualRAG indexing (backend=$backend, filter=${dateFilter.label}, alreadyIndexed=${existingIds.size})")
+        HyperLog.i("RAG", "Starting VisualRAG indexing (backend=$backend, filter=${dateFilter.summaryLabel()}, alreadyIndexed=${existingIds.size})")
 
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
@@ -66,9 +66,18 @@ class VisualRagEngine(
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT
         )
-        val minTs = dateFilter.minTimestampMillis()
-        val selection = if (minTs != null) "${MediaStore.Images.Media.DATE_TAKEN} >= ?" else null
-        val selectionArgs = if (minTs != null) arrayOf(minTs.toString()) else null
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        dateFilter.minTimestampMillis()?.let {
+            clauses += "${MediaStore.Images.Media.DATE_TAKEN} >= ?"
+            args += it.toString()
+        }
+        dateFilter.maxTimestampMillis()?.let {
+            clauses += "${MediaStore.Images.Media.DATE_TAKEN} <= ?"
+            args += it.toString()
+        }
+        val selection = if (clauses.isEmpty()) null else clauses.joinToString(" AND ")
+        val selectionArgs = if (args.isEmpty()) null else args.toTypedArray()
         context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             projection,

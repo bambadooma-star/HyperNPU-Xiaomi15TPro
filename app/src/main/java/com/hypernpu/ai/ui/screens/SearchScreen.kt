@@ -60,8 +60,9 @@ import coil.compose.AsyncImage
 import com.hypernpu.ai.rag.GalleryIndexWorker
 import com.hypernpu.ai.rag.ScoredPhoto
 import com.hypernpu.ai.rag.VisualRagEngine
+import com.hypernpu.ai.ui.components.DateFilterControls
 import com.hypernpu.ai.ui.theme.CoralAlert
-import com.hypernpu.ai.vision.DateRangeFilter
+import com.hypernpu.ai.vision.DateRangeSpec
 import kotlinx.coroutines.launch
 
 @Composable
@@ -73,7 +74,7 @@ fun SearchScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
-    var dateFilter by remember { mutableStateOf(DateRangeFilter.ALL) }
+    var dateFilter by remember { mutableStateOf(DateRangeSpec()) }
     var indexedCount by remember { mutableIntStateOf(visualRagEngine.getIndexedCount()) }
     var results by remember { mutableStateOf<List<ScoredPhoto>>(emptyList()) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -167,15 +168,7 @@ fun SearchScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DateRangeFilter.entries.forEach { f ->
-                        FilterChip(
-                            selected = dateFilter == f,
-                            onClick = { dateFilter = f },
-                            label = { Text(f.label, style = MaterialTheme.typography.labelSmall) }
-                        )
-                    }
-                }
+                DateFilterControls(spec = dateFilter, onChange = { dateFilter = it })
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { runSearch() }) {
@@ -189,7 +182,7 @@ fun SearchScreen(
                                 return@OutlinedButton
                             }
                             isIndexing = true
-                            statusText = "Indexing (${dateFilter.label}) on NPU..."
+                            statusText = "Indexing (${dateFilter.summaryLabel()}) on NPU..."
                             scope.launch {
                                 val res = visualRagEngine.indexNewPhotos(maxNew = 300, dateFilter = dateFilter)
                                 indexedCount = visualRagEngine.getIndexedCount()

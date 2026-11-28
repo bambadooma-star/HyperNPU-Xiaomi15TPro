@@ -71,7 +71,7 @@ class SmartCurationEngine(
     suspend fun scanGallery(
         bottomPercent: Int = 20,
         maxPhotosToScan: Int = 400,
-        dateFilter: DateRangeFilter = DateRangeFilter.ALL
+        dateFilter: DateRangeSpec = DateRangeSpec()
     ): Result<CurationResult> = withContext(Dispatchers.IO) {
         arbiter.withExclusiveWorkload(WorkloadKind.VISION_NPU, "Gallery Curation") {
             scanGalleryInternal(bottomPercent, maxPhotosToScan, dateFilter)
@@ -81,7 +81,7 @@ class SmartCurationEngine(
     private suspend fun scanGalleryInternal(
         bottomPercent: Int,
         maxPhotosToScan: Int,
-        dateFilter: DateRangeFilter
+        dateFilter: DateRangeSpec
     ): CurationResult {
         val backendLabel = visionEngine.ensureLoaded()
         val mediaItems = queryRecentImages(maxPhotosToScan, dateFilter)
@@ -176,9 +176,8 @@ class SmartCurationEngine(
             )
         }
 
-        val targetCount = ((candidates.size * bottomPercent.coerceIn(5, 60)) / 100)
-            .coerceAtLeast(if (candidates.isNotEmpty() && burstDuplicateIds.isNotEmpty()) burstDuplicateIds.size else 0)
-            .coerceAtMost(candidates.size)
+        val targetCount = kotlin.math.round(candidates.size * bottomPercent.coerceIn(5, 60) / 100.0).toInt()
+            .coerceIn(if (candidates.isNotEmpty()) 1 else 0, candidates.size)
 
         val flagged = candidates
             .sortedBy { it.combinedScore }
@@ -211,7 +210,7 @@ class SmartCurationEngine(
         }
     }
 
-    private fun queryRecentImages(limit: Int, dateFilter: DateRangeFilter = DateRangeFilter.ALL): List<MediaItem> {
+    private fun queryRecentImages(limit: Int, dateFilter: DateRangeSpec = DateRangeSpec()): List<MediaItem> {
         val items = mutableListOf<MediaItem>()
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
@@ -222,9 +221,18 @@ class SmartCurationEngine(
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT
         )
-        val minTs = dateFilter.minTimestampMillis()
-        val selection = if (minTs != null) "${MediaStore.Images.Media.DATE_TAKEN} >= ?" else null
-        val selectionArgs = if (minTs != null) arrayOf(minTs.toString()) else null
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        dateFilter.minTimestampMillis()?.let {
+            clauses += "${MediaStore.Images.Media.DATE_TAKEN} >= ?"
+            args += it.toString()
+        }
+        dateFilter.maxTimestampMillis()?.let {
+            clauses += "${MediaStore.Images.Media.DATE_TAKEN} <= ?"
+            args += it.toString()
+        }
+        val selection = if (clauses.isEmpty()) null else clauses.joinToString(" AND ")
+        val selectionArgs = if (args.isEmpty()) null else args.toTypedArray()
         val sort = "${MediaStore.Images.Media.DATE_TAKEN} DESC"
         context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
