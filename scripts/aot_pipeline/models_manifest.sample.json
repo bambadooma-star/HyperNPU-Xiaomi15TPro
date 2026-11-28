@@ -1,0 +1,32 @@
+{
+  "manifestVersion": 1,
+  "targetDevice": "Xiaomi 15T Pro (Dimensity 9400+ / MT6991 / NPU 890)",
+  "models": [
+    {
+      "id": "mobileclip_s2_image",
+      "name": "MobileCLIP-S2 Image Encoder (INT8)",
+      "role": "VISION_EMBEDDER",
+      "format": "TFLITE",
+      "accelerator": "NPU",
+      "filename": "mobileclip_s2_image_int8.tflite",
+      "sizeMb": 18.4,
+      "embeddingDim": 512,
+      "inputSize": 256,
+      "downloadUrl": "https://huggingface.co/anton96vice/mobileclip2_tflite/resolve/main/mobileclip2_s2_image_int8.tflite",
+      "sha256": ""
+    },
+    {
+      "id": "nima_mobilenetv3_aesthetic",
+      "name": "NIMA MobileNetV3 Aesthetic (INT8)",
+      "role": "AESTHETIC_SCORER",
+      "format": "TFLITE",
+      "accelerator": "NPU",
+      "filename": "nima_mobilenetv3_int8.tflite",
+      "sizeMb": 5.8,
+      "embeddingDim": 10,
+      "inputSize": 224,
+      "downloadUrl": "",
+      "sha256": ""
+    }
+  ]
+}

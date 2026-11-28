@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en" class="dark scroll-smooth">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HyperNPU — Offline AI Utility for Xiaomi 15T Pro (NPU 890)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { background: #070b14; color: #e6edf7; font-family: Inter, system-ui, sans-serif; }
+    .glow-cyan { box-shadow: 0 0 30px rgba(0, 229, 255, 0.16); }
+    .glass { background: rgba(19, 26, 42, 0.78); backdrop-filter: blur(12px); border: 1px solid rgba(255,255,255,0.08); }
+  </style>
+</head>
+<body class="antialiased">
+  <header class="border-b border-white/10 sticky top-0 z-50 glass">
+    <div class="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <span class="inline-block w-3 h-3 rounded-full bg-cyan-400 animate-pulse"></span>
+        <span class="font-bold text-xl tracking-tight">Hyper<span class="text-cyan-400">NPU</span></span>
+        <span class="hidden sm:inline-block text-xs px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">Dimensity 9400+ • NPU 890</span>
+      </div>
+      <nav class="flex items-center gap-6 text-sm text-slate-300">
+        <a href="#architecture" class="hover:text-cyan-400">Architecture</a>
+        <a href="#features" class="hover:text-cyan-400">Modules</a>
+        <a href="#install" class="hover:text-cyan-400">Sideload</a>
+        <a href="https://github.com/bambadooma-star/HyperNPU-Xiaomi15TPro/releases/latest" class="px-4 py-2 rounded-lg bg-cyan-400 text-slate-950 font-semibold hover:bg-cyan-300 transition">Download APK</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="max-w-6xl mx-auto px-6 pt-20 pb-16 text-center">
+      <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-medium bg-violet-500/15 text-violet-300 border border-violet-500/30 mb-6">
+        100% Offline • Zero Telemetry • Zero Root • Xiaomi 15T Pro Native
+      </div>
+      <h1 class="text-4xl sm:text-6xl font-extrabold tracking-tight leading-tight">
+        Unleash the <span class="text-transparent bg-clip-text bg-gradient-to-r from-cyan-400 to-violet-400">50 TOPS NPU 890</span><br/>on Your Own Silicon
+      </h1>
+      <p class="mt-6 text-lg text-slate-400 max-w-2xl mx-auto">
+        HyperNPU turns your Xiaomi 15T Pro (MT6991 + Immortalis-G925 MC12 + 12GB LPDDR5X) into a private AI workstation: 3-stage smart gallery curation, sub-20ms Visual RAG search, hardware telemetry, and local tool-calling chat.
+      </p>
+      <div class="mt-10 flex flex-wrap justify-center gap-4">
+        <a href="https://github.com/bambadooma-star/HyperNPU-Xiaomi15TPro/releases/latest" class="px-7 py-3.5 rounded-xl bg-cyan-400 text-slate-950 font-bold glow-cyan hover:bg-cyan-300 transition">
+          Download Debug APK (v0.1.0)
+        </a>
+        <a href="https://github.com/bambadooma-star/HyperNPU-Xiaomi15TPro" class="px-7 py-3.5 rounded-xl glass text-slate-200 font-semibold hover:border-cyan-400/50 transition">
+          View Source on GitHub
+        </a>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section id="architecture" class="max-w-6xl mx-auto px-6 py-14">
+      <h2 class="text-2xl font-bold mb-6">Hybrid Compute Routing &amp; Resource Arbiter</h2>
+      <div class="grid md:grid-cols-3 gap-6">
+        <div class="glass rounded-2xl p-6">
+          <div class="text-cyan-400 font-mono text-xs mb-2">VISION PIPELINE</div>
+          <h3 class="font-bold text-lg mb-2">MediaTek NPU 890 (LiteRT INT8)</h3>
+          <p class="text-sm text-slate-400">MobileCLIP-S2 &amp; NIMA MobileNetV3 route to <code class="text-cyan-300">litert-npu-runtime-mediatek</code> with GPU/CPU fallback for millisecond-per-image throughput.</p>
+        </div>
+        <div class="glass rounded-2xl p-6">
+          <div class="text-violet-400 font-mono text-xs mb-2">LANGUAGE ENGINE</div>
+          <h3 class="font-bold text-lg mb-2">Immortalis-G925 GPU (LiteRT-LM / Vulkan)</h3>
+          <p class="text-sm text-slate-400">2B–4B quantized LLMs run via LiteRT-LM GPU backend (plus optional <code class="text-violet-300">llama.cpp</code> Vulkan JNI) with strict English reasoning &amp; JSON tool-calling guardrails.</p>
+        </div>
+        <div class="glass rounded-2xl p-6">
+          <div class="text-emerald-400 font-mono text-xs mb-2">MEMORY GOVERNANCE</div>
+          <h3 class="font-bold text-lg mb-2">Mutual-Exclusion ResourceArbiter</h3>
+          <p class="text-sm text-slate-400">Never holds Vision + LLM in RAM simultaneously. Enforces <code class="text-emerald-300">MemoryInfo</code> checks, 60s idle auto-unload, and <code class="text-emerald-300">PowerManager</code> thermal throttling.</p>
+        </div>
+      </div>
+
+      <!-- Interactive Benchmark Table -->
+      <div class="glass rounded-2xl p-6 mt-8 overflow-x-auto">
+        <div class="flex flex-wrap items-center justify-between gap-4 mb-4">
+          <h3 class="font-bold text-lg">Xiaomi 15T Pro (MT6991) Target Latency Profile</h3>
+          <select id="workloadFilter" class="bg-slate-900 border border-white/15 rounded-lg px-3 py-1.5 text-sm">
+            <option value="all">All Workloads</option>
+            <option value="npu">NPU 890 Only</option>
+            <option value="gpu">Immortalis-G925 GPU</option>
+          </select>
+        </div>
+        <table class="w-full text-left text-sm">
+          <thead class="text-slate-400 border-b border-white/10">
+            <tr>
+              <th class="py-2">Pipeline</th>
+              <th class="py-2">Model / Algorithm</th>
+              <th class="py-2">Target Silicon</th>
+              <th class="py-2">Expected Latency</th>
+            </tr>
+          </thead>
+          <tbody id="benchBody" class="divide-y divide-white/5">
+            <tr data-kind="npu"><td class="py-2.5 font-medium">Burst Embedding</td><td>MobileCLIP-S2 (INT8)</td><td class="text-cyan-400">NPU 890</td><td>~4–8 ms / image</td></tr>
+            <tr data-kind="npu"><td class="py-2.5 font-medium">Aesthetic Scoring</td><td>NIMA MobileNetV3 (INT8)</td><td class="text-cyan-400">NPU 890</td><td>~2–4 ms / image</td></tr>
+            <tr data-kind="gpu"><td class="py-2.5 font-medium">Tool-Calling LLM</td><td>Gemma 3n E2B (INT4)</td><td class="text-violet-400">Immortalis-G925 GPU</td><td>~18–28 tok/s</td></tr>
+            <tr data-kind="npu"><td class="py-2.5 font-medium">Vector Search</td><td>SQLite 512-dim Cosine</td><td class="text-emerald-400">CPU NEON</td><td>&lt; 20 ms (10k photos)</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section id="features" class="max-w-6xl mx-auto px-6 py-14">
+      <h2 class="text-2xl font-bold mb-6">4 Core On-Device Modules</h2>
+      <div class="grid sm:grid-cols-2 gap-6">
+        <div class="glass rounded-2xl p-6">
+          <h3 class="font-bold text-lg text-cyan-300">Module A — Smart Gallery Curation</h3>
+          <p class="text-sm text-slate-400 mt-2">3-stage pipeline: CPU Laplacian blur &amp; exposure filter, 60s semantic burst clustering (&gt;92% cosine similarity), and NPU aesthetic ranking. Moves bottom X% (default 20%) safely via <code class="text-slate-200">MediaStore.createTrashRequest()</code> (30-day recovery).</p>
+        </div>
+        <div class="glass rounded-2xl p-6">
+          <h3 class="font-bold text-lg text-violet-300">Module B — Visual RAG Search</h3>
+          <p class="text-sm text-slate-400 mt-2">Overnight <code class="text-slate-200">WorkManager</code> indexing (Charging + Idle) stores 512-dim embeddings in local SQLite for instant bilingual Hebrew/English gallery retrieval.</p>
+        </div>
+        <div class="glass rounded-2xl p-6">
+          <h3 class="font-bold text-lg text-emerald-300">Module C — Zero-Root Diagnostics</h3>
+          <p class="text-sm text-slate-400 mt-2">Reads real-time battery current (mA), voltage, temperature, RAM pressure, thermal headroom, and <code class="text-slate-200">ApplicationExitInfo</code> crash/ANR history without Root.</p>
+        </div>
+        <div class="glass rounded-2xl p-6">
+          <h3 class="font-bold text-lg text-amber-300">Module D — Local Tool-Calling Chat</h3>
+          <p class="text-sm text-slate-400 mt-2">Hot-swappable <code class="text-slate-200">models_manifest.json</code> lets you sideload `.tflite` and `.litertlm` files and trigger gallery curation or diagnostics in natural English or Hebrew.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Sideload Guide -->
+    <section id="install" class="max-w-4xl mx-auto px-6 py-14">
+      <div class="glass rounded-2xl p-8">
+        <h2 class="text-2xl font-bold mb-4">Quick-Start Sideload on Xiaomi 15T Pro</h2>
+        <ol class="list-decimal list-inside space-y-2 text-sm text-slate-300">
+          <li>Download <code class="text-cyan-300">app-debug.apk</code> from GitHub Releases or Actions Artifacts.</li>
+          <li>Install via <code class="text-cyan-300">adb install -r app-debug.apk</code> or tap directly in Xiaomi Files (allow Install from Unknown Sources).</li>
+          <li>Grant <strong>Photos &amp; Videos</strong> permission when prompted so Smart Curation &amp; Visual RAG can scan <code class="text-cyan-300">MediaStore</code>.</li>
+          <li><em>(Optional)</em> Tap the <strong>Models</strong> icon in the top bar to download or sideload <code class="text-cyan-300">.tflite</code> / <code class="text-cyan-300">.litertlm</code> weights.</li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <footer class="border-t border-white/10 py-8 text-center text-xs text-slate-500">
+    HyperNPU • Built for Xiaomi 15T Pro (MediaTek Dimensity 9400+ / NPU 890) • 100% Offline Privacy
+  </footer>
+
+  <script>
+    document.getElementById('workloadFilter').addEventListener('change', (e) => {
+      const val = e.target.value;
+      document.querySelectorAll('#benchBody tr').forEach(row => {
+        row.style.display = (val === 'all' || row.dataset.kind === val) ? '' : 'none';
+      });
+    });
+  </script>
+</body>
+</html>
