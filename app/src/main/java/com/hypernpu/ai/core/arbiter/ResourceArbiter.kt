@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
+import com.hypernpu.ai.core.logging.HyperLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -90,6 +91,7 @@ class ResourceArbiter(private val context: Context) {
 
         val updated = readSystemState(requested, evictionNote ?: current.lastEvictionReason)
         _state.value = updated
+        HyperLog.i("Arbiter", "Acquired ${requested.label} | RAM=${updated.availableRamMb}MB | Thermal=${updated.thermalLabel}")
         scheduleIdleUnload(requested)
         Result.success(updated)
     }

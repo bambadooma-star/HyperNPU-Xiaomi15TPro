@@ -96,7 +96,7 @@ fun SearchScreen(
                             statusText = "${res.results.size} hits in ${res.latencyMs}ms (${res.modeLabel})"
                         }
                     }) {
-                        Text("Search")
+                        Text("Search", maxLines = 1, softWrap = false)
                     }
                     OutlinedButton(
                         enabled = !isIndexing,
@@ -118,13 +118,13 @@ fun SearchScreen(
                             }
                         }
                     ) {
-                        Text(if (isIndexing) "Indexing..." else "Index Now")
+                        Text(if (isIndexing) "Indexing..." else "Index", maxLines = 1, softWrap = false)
                     }
                     OutlinedButton(onClick = {
                         GalleryIndexWorker.scheduleOvernight(context)
                         statusText = "Overnight WorkManager job scheduled (Charging + Idle)."
                     }) {
-                        Text("Overnight")
+                        Text("Overnight", maxLines = 1, softWrap = false)
                     }
                 }
                 Spacer(Modifier.height(6.dp))

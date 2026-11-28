@@ -2,8 +2,8 @@ package com.hypernpu.ai.llm
 
 import com.hypernpu.ai.core.arbiter.ResourceArbiter
 import com.hypernpu.ai.core.arbiter.WorkloadKind
+import com.hypernpu.ai.core.logging.HyperLog
 import com.hypernpu.ai.core.models.ModelRepository
-import com.hypernpu.ai.core.models.ModelRole
 import com.hypernpu.ai.diagnostics.DiagnosticsEngine
 import com.hypernpu.ai.rag.VisualRagEngine
 import com.hypernpu.ai.vision.SmartCurationEngine
@@ -21,15 +21,14 @@ data class ToolCallPayload(
 data class AssistantTurnResult(
     val replyText: String,
     val executedTool: String? = null,
-    val navigationTarget: String? = null // "curate", "search", "diagnostics", or null
+    val navigationTarget: String? = null
 )
 
 /**
  * Module D: Conversational Orchestrator & Quantized Multilingual Guardrail.
- * - Enforces English-only internal reasoning + strict JSON tool schema when an LLM is loaded.
- * - Constrains Hebrew user-facing output to concise deterministic templates so 2B-4B INT4 models
- *   never suffer morphological degradation.
- * - Provides instant bilingual heuristic routing when no LLM binary is sideloaded yet.
+ * - Routes explicit tool intents (curate, search, diagnostics, models) deterministically.
+ * - Routes general chat & reasoning to the installed MT6991 NPU .litertlm model when available.
+ * - Provides fast bilingual offline fallback when no LLM binary is installed yet.
  */
 class LocalToolRegistry(
     private val arbiter: ResourceArbiter,
@@ -40,36 +39,68 @@ class LocalToolRegistry(
     private val diagnosticsEngine: DiagnosticsEngine
 ) {
 
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-
     suspend fun handleUserPrompt(userMessage: String): AssistantTurnResult {
+        val t0 = System.currentTimeMillis()
         val isHebrew = userMessage.any { it in '\u0590'..'\u05FF' }
+        HyperLog.i("Chat", "Prompt (${if (isHebrew) "HE" else "EN"}): $userMessage")
 
-        // Check if a .litertlm model is installed and try LLM-driven JSON tool calling
-        val llmFile = modelRepository.getInstalledModelFile(ModelRole.LLM_LITERTLM)
-        if (llmFile != null && llmFile.exists()) {
-            val acquired = arbiter.acquireWorkload(WorkloadKind.LLM_ENGINE)
-            if (acquired.isSuccess) {
-                if (!llmEngine.isLoaded()) {
-                    llmEngine.load(llmFile.absolutePath)
-                }
-                if (llmEngine.isLoaded()) {
-                    val prompt = buildSystemPrompt(userMessage)
-                    val raw = llmEngine.generateOnce(prompt).getOrNull()
-                    val parsed = raw?.let { extractToolCallJson(it) }
-                    if (parsed != null) {
-                        return executeToolCall(parsed, isHebrew)
-                    }
-                }
-            }
+        // 1. Check for direct deterministic tool commands first
+        val directTool = routeDeterministically(userMessage)
+        if (directTool.tool != "chat") {
+            HyperLog.i("Chat", "Matched tool: ${directTool.tool}")
+            return executeToolCall(directTool, isHebrew)
         }
 
-        // Fast deterministic bilingual router fallback (works out-of-the-box with zero LLM)
-        val routed = routeDeterministically(userMessage)
-        return executeToolCall(routed, isHebrew)
+        // 2. General conversation: use installed MT6991 NPU / GPU .litertlm model if present
+        val bestLlm = modelRepository.getBestInstalledLlmModel()
+        if (bestLlm != null) {
+            val acquired = arbiter.acquireWorkload(WorkloadKind.LLM_ENGINE)
+            if (acquired.isFailure) {
+                val msg = acquired.exceptionOrNull()?.message ?: "Resource arbiter busy"
+                HyperLog.w("Chat", "Arbiter blocked LLM: $msg")
+                return AssistantTurnResult(msg, executedTool = "Arbiter Guard")
+            }
+
+            val loadRes = if (!llmEngine.isLoaded()) llmEngine.load(bestLlm.localPath) else Result.success(Unit)
+            if (loadRes.isFailure) {
+                val err = loadRes.exceptionOrNull()?.message ?: "Unknown load error"
+                HyperLog.e("Chat", "LLM load failed: $err")
+                return AssistantTurnResult("Model load error: $err", executedTool = "LLM Error")
+            }
+
+            val llmPrompt = if (isHebrew) {
+                "Answer concisely and naturally (2-3 sentences). If asked in Hebrew, reply briefly in Hebrew or clear English.\nUser: $userMessage"
+            } else {
+                "Answer concisely (2-3 sentences).\nUser: $userMessage"
+            }
+
+            val genRes = llmEngine.generateOnce(llmPrompt)
+            val dt = System.currentTimeMillis() - t0
+            return genRes.fold(
+                onSuccess = { text ->
+                    val cleaned = text.trim().ifBlank { "(Empty model output)" }
+                    HyperLog.i("Chat", "LLM replied in ${dt}ms via ${llmEngine.backendName}")
+                    AssistantTurnResult(
+                        replyText = cleaned,
+                        executedTool = "${llmEngine.backendName} • ${dt}ms"
+                    )
+                },
+                onFailure = { err ->
+                    HyperLog.e("Chat", "LLM generation failed", err)
+                    AssistantTurnResult("Generation error: ${err.message}", executedTool = "LLM Error")
+                }
+            )
+        }
+
+        // 3. No .litertlm installed yet: friendly bilingual fallback
+        return executeToolCall(directTool, isHebrew, originalInput = userMessage)
     }
 
-    private suspend fun executeToolCall(call: ToolCallPayload, isHebrew: Boolean): AssistantTurnResult {
+    private suspend fun executeToolCall(
+        call: ToolCallPayload,
+        isHebrew: Boolean,
+        originalInput: String = ""
+    ): AssistantTurnResult {
         return when (call.tool.lowercase()) {
             "curate_gallery" -> {
                 val pct = call.percent.coerceIn(5, 50)
@@ -78,9 +109,9 @@ class LocalToolRegistry(
                     onSuccess = { r ->
                         val mb = r.reclaimableBytes / (1024.0 * 1024.0)
                         val msg = if (isHebrew) {
-                            "סרקתי ${r.totalScanned} תמונות (${r.backendUsed}). נמצאו ${r.flagged.size} מועמדות למחיקה (${r.burstDuplicatesCount} כפילויות רצף), חיסכון של ${"%.1f".format(mb)} MB. עברתי ללשונית הסינון לאישור סופי."
+                            "סרקתי ${r.totalScanned} תמונות (${r.backendUsed}). נמצאו ${r.flagged.size} מועמדות למחיקה (${r.burstDuplicatesCount} כפילויות רצף), חיסכון של ${"%.1f".format(mb)} MB."
                         } else {
-                            "Scanned ${r.totalScanned} photos (${r.backendUsed}). Flagged ${r.flagged.size} items (${r.burstDuplicatesCount} burst duplicates), ~${"%.1f".format(mb)} MB reclaimable. Open Curate tab to review & move to Trash."
+                            "Scanned ${r.totalScanned} photos (${r.backendUsed}). Flagged ${r.flagged.size} items (${r.burstDuplicatesCount} burst duplicates), ~${"%.1f".format(mb)} MB reclaimable."
                         }
                         AssistantTurnResult(msg, executedTool = "curate_gallery($pct%)", navigationTarget = "curate")
                     },
@@ -104,6 +135,7 @@ class LocalToolRegistry(
             "run_diagnostics" -> {
                 val snap = diagnosticsEngine.collectSnapshot()
                 val advice = diagnosticsEngine.analyzeDeterministic(snap)
+                HyperLog.i("Diagnostics", "Snapshot: ${snap.batteryPercent}% ${snap.batteryTempC}C, RAM=${snap.ramAvailableMb}MB")
                 val msg = if (isHebrew) {
                     "מצב מערכת (${advice.severity}): סוללה ${snap.batteryPercent}% (${snap.batteryTempC}°C), זיכרון פנוי ${snap.ramAvailableMb}MB, אחסון פנוי ${"%.1f".format(snap.storageFreeGb)}GB. ${advice.summary}"
                 } else {
@@ -116,36 +148,35 @@ class LocalToolRegistry(
                 val statuses = modelRepository.refreshStatuses()
                 val installed = statuses.count { it.installed }
                 val msg = if (isHebrew) {
-                    "מותקנים $installed מתוך ${statuses.size} מודלים. לחץ על אייקון המודלים למעלה לטעינה."
+                    "מותקנים $installed מתוך ${statuses.size} מודלים. לחץ על אייקון האחסון למעלה להורדה (למשל Gemma 3 270M ל-NPU 890)."
                 } else {
-                    "$installed of ${statuses.size} manifest models installed. Tap the Models icon in the top bar to sideload or download."
+                    "$installed of ${statuses.size} manifest models installed. Tap the Models icon in the top bar to download Gemma 3 270M (MT6991 NPU)."
                 }
                 AssistantTurnResult(msg, executedTool = "model_status()")
             }
 
             else -> {
-                val msg = if (call.reply.isNotBlank()) {
-                    call.reply
+                val lower = originalInput.lowercase().trim()
+                val isGreeting = lower in listOf("היי", "הי", "שלום", "אהלן", "מה נשמע", "hi", "hello", "hey") ||
+                    lower.startsWith("היי ") || lower.startsWith("שלום ") || lower.startsWith("hi ")
+                val msg = if (isGreeting) {
+                    if (isHebrew) {
+                        "היי! 👋 אני העוזר המקומי של HyperNPU. כרגע לא מותקן מודל שפה במכשיר — לחץ על אייקון האחסון למעלה כדי להוריד את Gemma 3 270M (NPU 890), או נסה פקודה מהירה כמו 'בדוק סוללה'."
+                    } else {
+                        "Hey! 👋 I'm HyperNPU's offline assistant. No LLM weights are downloaded yet — tap the Storage icon at the top to download Gemma 3 270M (MT6991 NPU 890), or try 'Run diagnostics'."
+                    }
                 } else if (isHebrew) {
-                    "אני עוזר ה-AI המקומי של HyperNPU. אפשר לבקש ממני: 'נקה 20% מהתמונות', 'חפש צילומי מסך', או 'בדוק סוללה וטמפרטורה'."
+                    "כדי לענות על שאלות חופשיות על ה-NPU, הורד תחילה מודל שפה (Gemma 3 270M MT6991) מאייקון האחסון למעלה. בינתיים אפשר לבקש: 'בדוק סוללה', 'מצב מודלים', או 'נקה 20% מהתמונות'."
                 } else {
-                    "I am HyperNPU's offline assistant. Try: 'Curate bottom 20% photos', 'Search screenshots', or 'Run battery diagnostics'."
+                    "No LLM weights installed yet. Tap the Storage icon at the top to download Gemma 3 270M (MT6991 NPU), or try: 'Run diagnostics' or 'Model status'."
                 }
-                AssistantTurnResult(msg, executedTool = null)
+                AssistantTurnResult(msg, executedTool = "Offline Router (No LLM)")
             }
         }
     }
 
     companion object {
-        internal fun buildSystemPrompt(userMessage: String): String = """
-            You are HyperNPU's on-device router. Think in English ONLY and output ONLY a single valid JSON object matching one of these tools:
-            {"tool":"curate_gallery","percent":20}
-            {"tool":"search_gallery","query":"keywords"}
-            {"tool":"run_diagnostics"}
-            {"tool":"model_status"}
-            {"tool":"chat","reply":"concise English answer under 40 words"}
-            User request: $userMessage
-        """.trimIndent()
+        private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
 
         internal fun extractToolCallJson(raw: String): ToolCallPayload? {
             val start = raw.indexOf('{')
@@ -153,8 +184,7 @@ class LocalToolRegistry(
             if (start == -1 || end <= start) return null
             val slice = raw.substring(start, end + 1)
             return runCatching {
-                Json { ignoreUnknownKeys = true; isLenient = true }
-                    .decodeFromString(ToolCallPayload.serializer(), slice)
+                jsonParser.decodeFromString(ToolCallPayload.serializer(), slice)
             }.getOrNull()
         }
 

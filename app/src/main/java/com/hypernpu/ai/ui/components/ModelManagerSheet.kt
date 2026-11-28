@@ -89,11 +89,16 @@ fun ModelManagerSheet(
                 if (dp.isDownloading) {
                     Spacer(Modifier.height(8.dp))
                     val frac = if (dp.totalBytes > 0) dp.bytesRead.toFloat() / dp.totalBytes else 0f
+                    val pctText = if (dp.totalBytes > 0) "${(frac * 100).toInt()}% • " else ""
+                    val totalText = if (dp.totalBytes > 0) " / ${dp.totalBytes / (1024 * 1024)} MB" else ""
                     LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
                     Text(
-                        "Downloading ${dp.modelId}: ${dp.bytesRead / (1024 * 1024)} MB",
+                        "Downloading ${dp.modelId}: $pctText${dp.bytesRead / (1024 * 1024)} MB$totalText",
                         style = MaterialTheme.typography.labelSmall
                     )
+                } else if (dp.error != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("Download failed: ${dp.error}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
                 }
             }
             Spacer(Modifier.height(12.dp))

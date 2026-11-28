@@ -2,6 +2,7 @@ package com.hypernpu.ai.core.models
 
 import android.content.Context
 import android.net.Uri
+import com.hypernpu.ai.core.logging.HyperLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,8 +36,10 @@ class ModelRepository(private val context: Context) {
     }
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(300, TimeUnit.SECONDS)
         .build()
 
     private val modelsDir: File by lazy {
@@ -81,6 +84,12 @@ class ModelRepository(private val context: Context) {
         return status?.let { File(it.localPath) }
     }
 
+    fun getBestInstalledLlmModel(): ModelInstallStatus? {
+        val installedLlms = refreshStatuses().filter { it.entry.role == ModelRole.LLM_LITERTLM && it.installed }
+        return installedLlms.firstOrNull { it.entry.accelerator == AcceleratorTarget.NPU }
+            ?: installedLlms.firstOrNull()
+    }
+
     fun getInstalledModelById(id: String): File? {
         val status = refreshStatuses().firstOrNull { it.entry.id == id && it.installed }
         return status?.let { File(it.localPath) }
@@ -88,6 +97,7 @@ class ModelRepository(private val context: Context) {
 
     suspend fun sideloadModel(entry: ModelEntry, sourceUri: Uri): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
+            HyperLog.i("Models", "Sideloading ${entry.filename} from $sourceUri")
             val dest = File(modelsDir, entry.filename)
             val tmp = File(modelsDir, "${entry.filename}.tmp")
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
@@ -109,7 +119,10 @@ class ModelRepository(private val context: Context) {
                 tmp.delete()
             }
             refreshStatuses()
+            HyperLog.i("Models", "Sideloaded ${entry.filename} (${dest.length() / (1024 * 1024)} MB)")
             dest
+        }.onFailure {
+            HyperLog.e("Models", "Sideload failed for ${entry.filename}", it)
         }
     }
 
@@ -118,9 +131,13 @@ class ModelRepository(private val context: Context) {
             return@withContext Result.failure(IllegalArgumentException("No download URL configured; use Sideload instead."))
         }
         runCatching {
+            HyperLog.i("Models", "Starting download: ${entry.id} -> ${entry.downloadUrl}")
             val dest = File(modelsDir, entry.filename)
             val tmp = File(modelsDir, "${entry.filename}.part")
-            val request = Request.Builder().url(entry.downloadUrl).build()
+            val request = Request.Builder()
+                .url(entry.downloadUrl)
+                .header("User-Agent", "HyperNPU-Android/0.1.1")
+                .build()
             _downloadProgress.value = DownloadProgress(entry.id, 0L, 0L, isDownloading = true)
 
             httpClient.newCall(request).execute().use { response ->
@@ -130,6 +147,7 @@ class ModelRepository(private val context: Context) {
                 val body = response.body ?: error("Empty response body")
                 val total = body.contentLength()
                 var readTotal = 0L
+                var lastLoggedPct = -10
                 val buf = ByteArray(64 * 1024)
 
                 body.byteStream().use { input ->
@@ -140,6 +158,13 @@ class ModelRepository(private val context: Context) {
                             output.write(buf, 0, read)
                             readTotal += read
                             _downloadProgress.value = DownloadProgress(entry.id, readTotal, total, isDownloading = true)
+                            if (total > 0) {
+                                val pct = ((readTotal * 100) / total).toInt()
+                                if (pct >= lastLoggedPct + 25) {
+                                    lastLoggedPct = pct
+                                    HyperLog.i("Models", "Downloading ${entry.id}: $pct% (${readTotal / (1024 * 1024)} MB)")
+                                }
+                            }
                         }
                     }
                 }
@@ -152,15 +177,20 @@ class ModelRepository(private val context: Context) {
             }
             _downloadProgress.value = null
             refreshStatuses()
+            HyperLog.i("Models", "Download complete: ${entry.filename} (${dest.length() / (1024 * 1024)} MB)")
             dest
         }.onFailure { err ->
+            HyperLog.e("Models", "Download error for ${entry.filename}", err)
             _downloadProgress.value = DownloadProgress(entry.id, 0L, 0L, isDownloading = false, error = err.message)
         }
     }
 
     suspend fun deleteModel(entry: ModelEntry) = withContext(Dispatchers.IO) {
         val file = File(modelsDir, entry.filename)
-        if (file.exists()) file.delete()
+        if (file.exists()) {
+            file.delete()
+            HyperLog.i("Models", "Deleted model ${entry.filename}")
+        }
         refreshStatuses()
     }
 

@@ -44,6 +44,7 @@ class HyperNpuApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.hypernpu.ai.core.logging.HyperLog.init(this)
         container = AppContainer(this)
         container.modelRepository.refreshStatuses()
     }
