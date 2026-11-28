@@ -138,6 +138,7 @@ fun ChatScreen(
     var activeJob by remember { mutableStateOf<Job?>(null) }
     var webEnabled by remember { mutableStateOf(true) }
     var npuOnly by remember { mutableStateOf(true) }
+    var ragEnabled by remember { mutableStateOf(false) }
     var thinkingLevel by remember { mutableStateOf(ThinkingLevel.MID) }
     var outputLength by remember { mutableStateOf(OutputLength.AUTO) }
     var showThinking by remember { mutableStateOf(false) }
@@ -153,6 +154,7 @@ fun ChatScreen(
     fun startNewChat() {
         if (isBusy) return
         toolRegistry.resetChatSession()
+        ragEnabled = false
         val fresh = chatHistoryStore.createSession()
         currentSessionId = fresh.id
         messages = listOf(welcomeBubble)
@@ -192,6 +194,7 @@ fun ChatScreen(
                 userMessage = trimmed,
                 webEnabled = webEnabled,
                 npuOnly = npuOnly,
+                ragEnabled = ragEnabled,
                 thinkingLevel = thinkingLevel,
                 outputLength = outputLength,
                 history = history,
@@ -266,7 +269,7 @@ fun ChatScreen(
                             text = if (settingsExpanded) {
                                 "Engine: $currentBackend"
                             } else {
-                                "${if (npuOnly) "NPU Only" else "Auto"} • ${if (webEnabled) "Web" else "Offline"} • Think: ${thinkingLevel.label} • Out: ${outputLength.label}"
+                                "${if (npuOnly) "NPU Only" else "Auto"} • ${if (webEnabled) "Web" else "Offline"}${if (ragEnabled) " • RAG" else ""} • Think: ${thinkingLevel.label} • Out: ${outputLength.label}"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -309,6 +312,11 @@ fun ChatScreen(
                                 selected = npuOnly,
                                 onClick = { npuOnly = !npuOnly },
                                 label = { Text(if (npuOnly) "NPU Only: ON" else "NPU Only: OFF", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = ragEnabled,
+                                onClick = { ragEnabled = !ragEnabled },
+                                label = { Text(if (ragEnabled) "RAG: ON" else "RAG: OFF", style = MaterialTheme.typography.labelSmall) }
                             )
                             FilterChip(
                                 selected = thinkingLevel != ThinkingLevel.LOW,

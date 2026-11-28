@@ -69,6 +69,7 @@ class LocalToolRegistry(
         userMessage: String,
         webEnabled: Boolean = true,
         npuOnly: Boolean = true,
+        ragEnabled: Boolean = false,
         thinkingLevel: ThinkingLevel = ThinkingLevel.MID,
         outputLength: OutputLength = OutputLength.AUTO,
         history: List<Pair<String, String>> = emptyList(),
@@ -78,10 +79,10 @@ class LocalToolRegistry(
         val isHebrew = userMessage.any { it in '\u0590'..'\u05FF' }
         val lower = userMessage.lowercase()
         llmEngine.npuOnlyMode = npuOnly
-        HyperLog.i("Chat", "Prompt (${if (isHebrew) "HE" else "EN"}, web=$webEnabled, npuOnly=$npuOnly, think=${thinkingLevel.label}, out=${outputLength.label}): $userMessage")
+        HyperLog.i("Chat", "Prompt (${if (isHebrew) "HE" else "EN"}, web=$webEnabled, npuOnly=$npuOnly, rag=$ragEnabled, think=${thinkingLevel.label}, out=${outputLength.label}): $userMessage")
 
         val directTool = routeDeterministically(userMessage)
-        if (directTool.tool in listOf("curate_gallery", "search_gallery", "model_status")) {
+        if (directTool.tool == "model_status" || (ragEnabled && directTool.tool in listOf("curate_gallery", "search_gallery"))) {
             return executeToolCall(directTool, isHebrew)
         }
 
@@ -125,6 +126,17 @@ class LocalToolRegistry(
                 val joined = snippets.joinToString("\n- ", prefix = "- ")
                 contextBlocks += "Live Web Search Results:\n$joined"
                 fallbackLiveText = joined
+            }
+        }
+        if (ragEnabled && !isDateQuery && !isPhoneQuery && !isGreeting(lower) && !isMathQuery) {
+            val ragResponse = visualRagEngine.search(userMessage, limit = 5)
+            if (ragResponse.results.isNotEmpty()) {
+                val ragLines = ragResponse.results.joinToString("\n") { scored ->
+                    val pct = (scored.similarity * 100f).toInt()
+                    val tags = if (scored.photo.tags.isNotBlank()) " [${scored.photo.tags}]" else ""
+                    "- ${scored.photo.displayName} (${pct}% match, ${scored.photo.relativePath})$tags"
+                }
+                contextBlocks += "[GALLERY RAG MATCHES]\n$ragLines"
             }
         }
 
