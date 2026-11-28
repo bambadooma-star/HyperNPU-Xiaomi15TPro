@@ -144,13 +144,17 @@ class VisualRagEngine(
         val expandedTokens = expandBilingualTokens(query)
         val hasClipText = modelRepository.getInstalledModelFile(ModelRole.TEXT_EMBEDDER) != null
 
-        val results = if (hasClipText) {
+        val rawResults = if (hasClipText) {
             // Hybrid: keyword filter + vector similarity
-            val keywordHits = vectorStore.searchByKeywords(expandedTokens, limit)
-            if (keywordHits.isNotEmpty()) keywordHits else vectorStore.searchByKeywords(emptyList(), limit)
+            val keywordHits = vectorStore.searchByKeywords(expandedTokens, limit * 2)
+            if (keywordHits.isNotEmpty()) keywordHits else vectorStore.searchByKeywords(emptyList(), limit * 2)
         } else {
-            vectorStore.searchByKeywords(expandedTokens, limit)
+            vectorStore.searchByKeywords(expandedTokens, limit * 2)
         }
+        val results = rawResults
+            .filter { it.similarity > 0.50f }
+            .sortedByDescending { it.similarity }
+            .take(limit)
 
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         val mode = if (hasClipText) "CLIP + Metadata Hybrid" else "Metadata & Quality Index"

@@ -68,6 +68,13 @@ class SmartCurationEngine(
     private val _progress = MutableStateFlow(CurationScanProgress())
     val progress: StateFlow<CurationScanProgress> = _progress.asStateFlow()
 
+    @Volatile
+    private var cancelRequested = false
+
+    fun cancelScan() {
+        cancelRequested = true
+    }
+
     suspend fun scanGallery(
         bottomPercent: Int = 20,
         maxPhotosToScan: Int = 400,
@@ -83,6 +90,7 @@ class SmartCurationEngine(
         maxPhotosToScan: Int,
         dateFilter: DateRangeSpec
     ): CurationResult {
+        cancelRequested = false
         val backendLabel = visionEngine.ensureLoaded()
         val mediaItems = queryRecentImages(maxPhotosToScan, dateFilter)
         if (mediaItems.isEmpty()) {
@@ -100,6 +108,22 @@ class SmartCurationEngine(
 
         val analyzed = mutableListOf<AnalyzedPhoto>()
         mediaItems.forEachIndexed { index, item ->
+            if (cancelRequested) {
+                _progress.value = CurationScanProgress(
+                    isScanning = false,
+                    processed = index,
+                    total = mediaItems.size,
+                    stageLabel = "Stopped by user",
+                    backendLabel = backendLabel
+                )
+                return CurationResult(
+                    totalScanned = analyzed.size,
+                    flagged = emptyList(),
+                    burstDuplicatesCount = 0,
+                    reclaimableBytes = 0L,
+                    backendUsed = backendLabel
+                )
+            }
             arbiter.touchActivity()
             val itemUri = item.uri ?: return@forEachIndexed
             val bitmap = decodeThumbnail(itemUri, 256)

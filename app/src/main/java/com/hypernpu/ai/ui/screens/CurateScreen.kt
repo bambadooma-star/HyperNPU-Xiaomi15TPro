@@ -182,7 +182,11 @@ fun CurateScreen(
                                         candidates = r.flagged
                                         if (r.flagged.isNotEmpty()) settingsExpanded = false
                                         val mb = r.reclaimableBytes / (1024.0 * 1024.0)
-                                        summaryLine = "Scanned ${r.totalScanned} • Flagged ${r.flagged.size} (${r.burstDuplicatesCount} bursts) • ~${"%.1f".format(mb)} MB"
+                                        summaryLine = if (progress.stageLabel == "Stopped by user") {
+                                            "Scan stopped (${r.totalScanned} scanned)."
+                                        } else {
+                                            "Scanned ${r.totalScanned} • Flagged ${r.flagged.size} (${r.burstDuplicatesCount} bursts) • ~${"%.1f".format(mb)} MB"
+                                        }
                                     },
                                     onFailure = { err ->
                                         summaryLine = "Scan paused: ${err.message}"
@@ -192,6 +196,15 @@ fun CurateScreen(
                         }
                     ) {
                         Text(if (progress.isScanning) "Scanning..." else "Scan Gallery", maxLines = 1, softWrap = false)
+                    }
+
+                    if (progress.isScanning) {
+                        Button(
+                            colors = ButtonDefaults.buttonColors(containerColor = CoralAlert),
+                            onClick = { curationEngine.cancelScan() }
+                        ) {
+                            Text("Stop", maxLines = 1, softWrap = false)
+                        }
                     }
 
                     val selectedCount = candidates.count { it.selectedForTrash }
