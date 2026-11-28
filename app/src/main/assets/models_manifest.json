@@ -1,34 +1,20 @@
 {
-  "manifestVersion": 2,
+  "manifestVersion": 3,
   "targetDevice": "Xiaomi 15T Pro (Dimensity 9400+ / MT6991 / NPU 890)",
   "models": [
     {
-      "id": "gemma3_270m_mt6991_npu",
-      "name": "Gemma 3 270M IT (MT6991 NPU 890)",
+      "id": "gemma4_e2b_npu",
+      "name": "Gemma 4 E2B IT (NPU 890 On-Device)",
       "role": "LLM_LITERTLM",
       "format": "LITERTLM",
       "accelerator": "NPU",
-      "filename": "gemma3-270m-it-q8.mediatek.mt6991.litertlm",
-      "sizeMb": 305.0,
+      "filename": "gemma-4-E2B-it_NPU_Uncompiled.litertlm",
+      "sizeMb": 2150.0,
       "embeddingDim": 0,
-      "inputSize": 1280,
-      "downloadUrl": "https://huggingface.co/litert-community/gemma-3-270m-it/resolve/main/gemma3-270m-it-q8.mediatek.mt6991.litertlm",
+      "inputSize": 4096,
+      "downloadUrl": "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it_NPU_Uncompiled.litertlm",
       "sha256": "",
-      "description": "Fast AOT-compiled LLM for Xiaomi 15T Pro (MT6991 NPU 890). Ideal for quick offline chat & testing."
-    },
-    {
-      "id": "gemma3_1b_mt6991_npu",
-      "name": "Gemma 3 1B IT (MT6991 NPU 890)",
-      "role": "LLM_LITERTLM",
-      "format": "LITERTLM",
-      "accelerator": "NPU",
-      "filename": "Gemma3-1B-IT_q4_ekv1280_mt6991.litertlm",
-      "sizeMb": 610.0,
-      "embeddingDim": 0,
-      "inputSize": 1280,
-      "downloadUrl": "https://huggingface.co/litert-community/Gemma3-1B-IT/resolve/main/Gemma3-1B-IT_q4_ekv1280_mt6991.litertlm",
-      "sha256": "",
-      "description": "1B INT4 LLM precompiled specifically for MediaTek MT6991 NPU 890."
+      "description": "Gemma 4 E2B compiled/dispatched for NPU via LiteRT-LM (with GPU/CPU fallback)."
     },
     {
       "id": "gemma4_e2b_gpu",
@@ -42,35 +28,35 @@
       "inputSize": 4096,
       "downloadUrl": "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it-gpu.litertlm",
       "sha256": "",
-      "description": "Heavy multimodal-capable Gemma 4 E2B running on Immortalis-G925 GPU via LiteRT-LM."
+      "description": "Gemma 4 E2B optimized for Immortalis-G925 MC12 GPU via LiteRT-LM."
+    },
+    {
+      "id": "qwen25_1_5b_litertlm",
+      "name": "Qwen 2.5 1.5B Instruct (Q8 LiteRT-LM)",
+      "role": "LLM_LITERTLM",
+      "format": "LITERTLM",
+      "accelerator": "GPU",
+      "filename": "Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv4096.litertlm",
+      "sizeMb": 1650.0,
+      "embeddingDim": 0,
+      "inputSize": 4096,
+      "downloadUrl": "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv4096.litertlm",
+      "sha256": "",
+      "description": "Fast 1.5B multilingual assistant via LiteRT-LM (GPU/CPU)."
     },
     {
       "id": "mobileclip_s2_image",
-      "name": "MobileCLIP-S2 Vision (LiteRT NPU 890)",
+      "name": "MobileCLIP-S2 Vision (NPU 890)",
       "role": "VISION_EMBEDDER",
       "format": "TFLITE",
       "accelerator": "NPU",
       "filename": "mobileclip_s2_datacompdr_last.tflite",
-      "sizeMb": 36.0,
+      "sizeMb": 378.0,
       "embeddingDim": 512,
       "inputSize": 256,
       "downloadUrl": "https://huggingface.co/anton96vice/mobileclip2_tflite/resolve/main/mobileclip_s2_datacompdr_last.tflite",
       "sha256": "",
       "description": "512-dim MobileCLIP-S2 vision encoder for MediaTek NPU 890 burst clustering & Visual RAG."
-    },
-    {
-      "id": "nima_mobilenetv3_aesthetic",
-      "name": "NIMA MobileNetV3 Aesthetic (INT8)",
-      "role": "AESTHETIC_SCORER",
-      "format": "TFLITE",
-      "accelerator": "NPU",
-      "filename": "nima_mobilenetv3_int8.tflite",
-      "sizeMb": 5.8,
-      "embeddingDim": 10,
-      "inputSize": 224,
-      "downloadUrl": "",
-      "sha256": "",
-      "description": "Lightweight aesthetic quality scorer (0-100). Generate via /scripts/aot_pipeline and Sideload."
     }
   ]
 }

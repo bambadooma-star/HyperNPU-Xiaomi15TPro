@@ -24,7 +24,7 @@ class LocalToolRegistryTest {
         val diag = LocalToolRegistry.routeDeterministically("בדוק סוללה וטמפרטורה")
         assertEquals("run_diagnostics", diag.tool)
 
-        val search = LocalToolRegistry.routeDeterministically("Search screenshots")
+        val search = LocalToolRegistry.routeDeterministically("Search gallery screenshots")
         assertEquals("search_gallery", search.tool)
     }
 }

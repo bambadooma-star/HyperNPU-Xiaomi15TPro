@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer NPU chip pins -->
+    <path
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:pathData="M40,22 L40,30 M54,22 L54,30 M68,22 L68,30
+                          M40,78 L40,86 M54,78 L54,86 M68,78 L68,86
+                          M22,40 L30,40 M22,54 L30,54 M22,68 L30,68
+                          M78,40 L86,40 M78,54 L86,54 M78,68 L86,68" />
+    <!-- Chip body -->
+    <path
+        android:fillColor="#162238"
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="2.8"
+        android:pathData="M34,30 L74,30 Q78,30 78,34 L78,74 Q78,78 74,78 L34,78 Q30,78 30,74 L30,34 Q30,30 34,30 Z" />
+    <!-- Inner neural diamond -->
+    <path
+        android:fillColor="#7C4DFF"
+        android:pathData="M54,39 L69,54 L54,69 L39,54 Z" />
+    <!-- Glowing AI core -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M54,46 L62,54 L54,62 L46,54 Z" />
+</vector>

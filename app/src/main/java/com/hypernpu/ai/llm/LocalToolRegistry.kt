@@ -7,6 +7,7 @@ import com.hypernpu.ai.core.models.ModelRepository
 import com.hypernpu.ai.diagnostics.DiagnosticsEngine
 import com.hypernpu.ai.rag.VisualRagEngine
 import com.hypernpu.ai.vision.SmartCurationEngine
+import com.hypernpu.ai.web.WebSearchEngine
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -25,10 +26,7 @@ data class AssistantTurnResult(
 )
 
 /**
- * Module D: Conversational Orchestrator & Quantized Multilingual Guardrail.
- * - Routes explicit tool intents (curate, search, diagnostics, models) deterministically.
- * - Routes general chat & reasoning to the installed MT6991 NPU .litertlm model when available.
- * - Provides fast bilingual offline fallback when no LLM binary is installed yet.
+ * Module D: Conversational Orchestrator with Live Internet RAG + Local Diagnostics + Strict NPU-Only Support.
  */
 class LocalToolRegistry(
     private val arbiter: ResourceArbiter,
@@ -36,64 +34,129 @@ class LocalToolRegistry(
     private val llmEngine: LlmEngine,
     private val curationEngine: SmartCurationEngine,
     private val visualRagEngine: VisualRagEngine,
-    private val diagnosticsEngine: DiagnosticsEngine
+    private val diagnosticsEngine: DiagnosticsEngine,
+    private val webSearchEngine: WebSearchEngine
 ) {
 
-    suspend fun handleUserPrompt(userMessage: String): AssistantTurnResult {
+    suspend fun handleUserPrompt(
+        userMessage: String,
+        webEnabled: Boolean = true,
+        npuOnly: Boolean = false
+    ): AssistantTurnResult {
         val t0 = System.currentTimeMillis()
         val isHebrew = userMessage.any { it in '\u0590'..'\u05FF' }
-        HyperLog.i("Chat", "Prompt (${if (isHebrew) "HE" else "EN"}): $userMessage")
+        val lower = userMessage.lowercase()
+        llmEngine.npuOnlyMode = npuOnly
+        HyperLog.i("Chat", "Prompt (${if (isHebrew) "HE" else "EN"}, web=$webEnabled, npuOnly=$npuOnly): $userMessage")
 
-        // 1. Check for direct deterministic tool commands first
+        // 1. Direct gallery/model tools
         val directTool = routeDeterministically(userMessage)
-        if (directTool.tool != "chat") {
-            HyperLog.i("Chat", "Matched tool: ${directTool.tool}")
+        if (directTool.tool in listOf("curate_gallery", "search_gallery", "model_status")) {
             return executeToolCall(directTool, isHebrew)
         }
 
-        // 2. General conversation: use installed MT6991 NPU / GPU .litertlm model if present
+        // 2. Gather live grounded context (Date/Time + Diagnostics + News/Web)
+        val liveDate = webSearchEngine.getLiveDateTimeContext()
+        val isNewsQuery = lower.contains("חדשות") || lower.contains("news") || lower.contains("עדכונ") || lower.contains("מה חדש")
+        val isDateQuery = lower.contains("איזה יום") || lower.contains("מה התאריך") || lower.contains("מה השעה") ||
+            lower.contains("what day") || lower.contains("what date") || lower.contains("what time")
+        val isPhoneQuery = directTool.tool == "run_diagnostics" || lower.contains("מצב הטלפון") || lower.contains("phone status")
+
+        val contextBlocks = mutableListOf("Current Date/Time: $liveDate")
+        var fallbackLiveText: String? = null
+
+        if (isPhoneQuery) {
+            val snap = diagnosticsEngine.collectSnapshot()
+            val advice = diagnosticsEngine.analyzeDeterministic(snap)
+            val phoneSummary = if (isHebrew) {
+                "מצב הטלפון (${advice.severity}): סוללה ${snap.batteryPercent}% (${snap.batteryTempC}°C), זיכרון פנוי ${snap.ramAvailableMb}MB/${snap.ramTotalMb}MB, אחסון פנוי ${"%.1f".format(snap.storageFreeGb)}GB, תרמיקה: ${snap.thermalLabel}. ${advice.summary}"
+            } else {
+                "Phone Status (${advice.severity}): Battery ${snap.batteryPercent}% (${snap.batteryTempC}°C), RAM ${snap.ramAvailableMb}MB/${snap.ramTotalMb}MB free, Storage ${"%.1f".format(snap.storageFreeGb)}GB free, Thermal: ${snap.thermalLabel}. ${advice.summary}"
+            }
+            contextBlocks += phoneSummary
+            fallbackLiveText = phoneSummary
+        }
+
+        if (isDateQuery) {
+            fallbackLiveText = if (isHebrew) "היום $liveDate" else "Today is $liveDate"
+        }
+
+        if (webEnabled && isNewsQuery) {
+            val headlines = webSearchEngine.fetchTopNews(hebrew = isHebrew, limit = 7)
+            if (headlines.isNotEmpty()) {
+                val joined = headlines.mapIndexed { i, h -> "${i + 1}. $h" }.joinToString("\n")
+                contextBlocks += "Live Top News Headlines:\n$joined"
+                fallbackLiveText = (if (isHebrew) "כותרות החדשות להיום ($liveDate):\n" else "Top News ($liveDate):\n") + joined
+            }
+        } else if (webEnabled && !isDateQuery && !isPhoneQuery && !isGreeting(lower)) {
+            val snippets = webSearchEngine.searchWeb(userMessage, limit = 4)
+            if (snippets.isNotEmpty()) {
+                val joined = snippets.joinToString("\n- ", prefix = "- ")
+                contextBlocks += "Live Web Search Results:\n$joined"
+                fallbackLiveText = joined
+            }
+        }
+
+        // 3. Run on-device LLM with grounded live context (if installed)
         val bestLlm = modelRepository.getBestInstalledLlmModel()
         if (bestLlm != null) {
             val acquired = arbiter.acquireWorkload(WorkloadKind.LLM_ENGINE)
             if (acquired.isFailure) {
                 val msg = acquired.exceptionOrNull()?.message ?: "Resource arbiter busy"
                 HyperLog.w("Chat", "Arbiter blocked LLM: $msg")
-                return AssistantTurnResult(msg, executedTool = "Arbiter Guard")
+                return AssistantTurnResult(fallbackLiveText ?: msg, executedTool = "Arbiter Guard")
             }
 
             val loadRes = if (!llmEngine.isLoaded()) llmEngine.load(bestLlm.localPath) else Result.success(Unit)
             if (loadRes.isFailure) {
-                val err = loadRes.exceptionOrNull()?.message ?: "Unknown load error"
-                HyperLog.e("Chat", "LLM load failed: $err")
-                return AssistantTurnResult("Model load error: $err", executedTool = "LLM Error")
+                val err = loadRes.exceptionOrNull()?.message ?: "Model load failed"
+                val combined = if (fallbackLiveText != null) "$fallbackLiveText\n\n[$err]" else err
+                return AssistantTurnResult(combined, executedTool = llmEngine.backendName)
             }
 
-            val llmPrompt = if (isHebrew) {
-                "Answer concisely and naturally (2-3 sentences). If asked in Hebrew, reply briefly in Hebrew or clear English.\nUser: $userMessage"
-            } else {
-                "Answer concisely (2-3 sentences).\nUser: $userMessage"
+            val groundedPrompt = buildString {
+                appendLine("You are HyperNPU, an intelligent on-device AI assistant with live internet & phone telemetry access.")
+                appendLine("Use ONLY the verified live context below when answering about date, news, weather, or phone status. Be concise and helpful.")
+                if (isHebrew) appendLine("Reply in natural, clear Hebrew (or concise English if technical).")
+                appendLine()
+                appendLine("[LIVE CONTEXT]")
+                contextBlocks.forEach { appendLine(it) }
+                appendLine("[/LIVE CONTEXT]")
+                appendLine("User: $userMessage")
             }
 
-            val genRes = llmEngine.generateOnce(llmPrompt)
+            val genRes = llmEngine.generateOnce(groundedPrompt)
             val dt = System.currentTimeMillis() - t0
             return genRes.fold(
                 onSuccess = { text ->
-                    val cleaned = text.trim().ifBlank { "(Empty model output)" }
+                    val cleaned = text.trim().ifBlank { fallbackLiveText ?: "(Empty model output)" }
                     HyperLog.i("Chat", "LLM replied in ${dt}ms via ${llmEngine.backendName}")
                     AssistantTurnResult(
                         replyText = cleaned,
-                        executedTool = "${llmEngine.backendName} • ${dt}ms"
+                        executedTool = "${bestLlm.entry.name} • ${llmEngine.backendName} • ${dt}ms"
                     )
                 },
                 onFailure = { err ->
                     HyperLog.e("Chat", "LLM generation failed", err)
-                    AssistantTurnResult("Generation error: ${err.message}", executedTool = "LLM Error")
+                    AssistantTurnResult(
+                        replyText = fallbackLiveText ?: "Generation error: ${err.message}",
+                        executedTool = "Live Fallback (${err.message})"
+                    )
                 }
             )
         }
 
-        // 3. No .litertlm installed yet: friendly bilingual fallback
+        // 4. No LLM installed: return live web/news/date/phone result directly
+        val dt = System.currentTimeMillis() - t0
+        if (fallbackLiveText != null) {
+            return AssistantTurnResult(fallbackLiveText, executedTool = "Live Web/System • ${dt}ms")
+        }
         return executeToolCall(directTool, isHebrew, originalInput = userMessage)
+    }
+
+    private fun isGreeting(lower: String): Boolean {
+        val t = lower.trim()
+        return t in listOf("היי", "הי", "שלום", "אהלן", "מה נשמע", "hi", "hello", "hey")
     }
 
     private suspend fun executeToolCall(
@@ -109,9 +172,9 @@ class LocalToolRegistry(
                     onSuccess = { r ->
                         val mb = r.reclaimableBytes / (1024.0 * 1024.0)
                         val msg = if (isHebrew) {
-                            "סרקתי ${r.totalScanned} תמונות (${r.backendUsed}). נמצאו ${r.flagged.size} מועמדות למחיקה (${r.burstDuplicatesCount} כפילויות רצף), חיסכון של ${"%.1f".format(mb)} MB."
+                            "סרקתי ${r.totalScanned} תמונות (${r.backendUsed}). נמצאו ${r.flagged.size} מועמדות למחיקה."
                         } else {
-                            "Scanned ${r.totalScanned} photos (${r.backendUsed}). Flagged ${r.flagged.size} items (${r.burstDuplicatesCount} burst duplicates), ~${"%.1f".format(mb)} MB reclaimable."
+                            "Scanned ${r.totalScanned} photos (${r.backendUsed}). Flagged ${r.flagged.size} items (~${"%.1f".format(mb)} MB)."
                         }
                         AssistantTurnResult(msg, executedTool = "curate_gallery($pct%)", navigationTarget = "curate")
                     },
@@ -125,52 +188,31 @@ class LocalToolRegistry(
                 val q = call.query.ifBlank { "screenshot" }
                 val res = visualRagEngine.search(q, limit = 20)
                 val msg = if (isHebrew) {
-                    "חיפוש עבור \"$q\" החזיר ${res.results.size} תוצאות תוך ${res.latencyMs}ms (${res.modeLabel})."
+                    "חיפוש עבור \"$q\" החזיר ${res.results.size} תוצאות תוך ${res.latencyMs}ms."
                 } else {
-                    "Search for \"$q\" returned ${res.results.size} matches in ${res.latencyMs}ms (${res.modeLabel})."
+                    "Search for \"$q\" returned ${res.results.size} matches in ${res.latencyMs}ms."
                 }
                 AssistantTurnResult(msg, executedTool = "search_gallery($q)", navigationTarget = "search")
-            }
-
-            "run_diagnostics" -> {
-                val snap = diagnosticsEngine.collectSnapshot()
-                val advice = diagnosticsEngine.analyzeDeterministic(snap)
-                HyperLog.i("Diagnostics", "Snapshot: ${snap.batteryPercent}% ${snap.batteryTempC}C, RAM=${snap.ramAvailableMb}MB")
-                val msg = if (isHebrew) {
-                    "מצב מערכת (${advice.severity}): סוללה ${snap.batteryPercent}% (${snap.batteryTempC}°C), זיכרון פנוי ${snap.ramAvailableMb}MB, אחסון פנוי ${"%.1f".format(snap.storageFreeGb)}GB. ${advice.summary}"
-                } else {
-                    "Diagnostics (${advice.severity}): Battery ${snap.batteryPercent}% (${snap.batteryTempC}°C), RAM ${snap.ramAvailableMb}MB free, Storage ${"%.1f".format(snap.storageFreeGb)}GB free. ${advice.summary}"
-                }
-                AssistantTurnResult(msg, executedTool = "run_diagnostics()", navigationTarget = "diagnostics")
             }
 
             "model_status" -> {
                 val statuses = modelRepository.refreshStatuses()
                 val installed = statuses.count { it.installed }
                 val msg = if (isHebrew) {
-                    "מותקנים $installed מתוך ${statuses.size} מודלים. לחץ על אייקון האחסון למעלה להורדה (למשל Gemma 3 270M ל-NPU 890)."
+                    "מותקנים $installed מתוך ${statuses.size} מודלים."
                 } else {
-                    "$installed of ${statuses.size} manifest models installed. Tap the Models icon in the top bar to download Gemma 3 270M (MT6991 NPU)."
+                    "$installed of ${statuses.size} manifest models installed."
                 }
                 AssistantTurnResult(msg, executedTool = "model_status()")
             }
 
             else -> {
-                val lower = originalInput.lowercase().trim()
-                val isGreeting = lower in listOf("היי", "הי", "שלום", "אהלן", "מה נשמע", "hi", "hello", "hey") ||
-                    lower.startsWith("היי ") || lower.startsWith("שלום ") || lower.startsWith("hi ")
-                val msg = if (isGreeting) {
-                    if (isHebrew) {
-                        "היי! 👋 אני העוזר המקומי של HyperNPU. כרגע לא מותקן מודל שפה במכשיר — לחץ על אייקון האחסון למעלה כדי להוריד את Gemma 3 270M (NPU 890), או נסה פקודה מהירה כמו 'בדוק סוללה'."
-                    } else {
-                        "Hey! 👋 I'm HyperNPU's offline assistant. No LLM weights are downloaded yet — tap the Storage icon at the top to download Gemma 3 270M (MT6991 NPU 890), or try 'Run diagnostics'."
-                    }
-                } else if (isHebrew) {
-                    "כדי לענות על שאלות חופשיות על ה-NPU, הורד תחילה מודל שפה (Gemma 3 270M MT6991) מאייקון האחסון למעלה. בינתיים אפשר לבקש: 'בדוק סוללה', 'מצב מודלים', או 'נקה 20% מהתמונות'."
+                val msg = if (isHebrew) {
+                    "היי! 👋 אני מחובר לאינטרנט ולטלפון. נסה לשאול: 'איזה יום היום?', 'תעשה לי סיכום חדשות היום', או 'מה מצב הטלפון?'."
                 } else {
-                    "No LLM weights installed yet. Tap the Storage icon at the top to download Gemma 3 270M (MT6991 NPU), or try: 'Run diagnostics' or 'Model status'."
+                    "Hey! 👋 I have live Web & Phone access. Ask: 'What day is it?', 'Summarize today's news', or 'Phone status'."
                 }
-                AssistantTurnResult(msg, executedTool = "Offline Router (No LLM)")
+                AssistantTurnResult(msg, executedTool = "Live Assistant")
             }
         }
     }
@@ -192,20 +234,20 @@ class LocalToolRegistry(
             val lower = input.lowercase()
             return when {
                 lower.contains("curate") || lower.contains("trash") || lower.contains("clean") ||
-                    lower.contains("נקה") || lower.contains("סינון") || lower.contains("מחיק") || lower.contains("סרוק") -> {
+                    lower.contains("נקה") || lower.contains("סינון") || lower.contains("סרוק תמונות") -> {
                     val pct = Regex("(\\d{1,2})\\s*%").find(lower)?.groupValues?.get(1)?.toIntOrNull() ?: 20
                     ToolCallPayload(tool = "curate_gallery", percent = pct)
                 }
-                lower.contains("search") || lower.contains("find") || lower.contains("photo") ||
-                    lower.contains("חפש") || lower.contains("תמונ") || lower.contains("מצא") -> {
-                    val cleaned = input.replace(Regex("(search|find|photos|pictures|חפש|מצא|תמונות|של)"), "").trim()
+                lower.contains("search gallery") || lower.contains("find photo") ||
+                    lower.contains("חפש בגלריה") || lower.contains("תמונות של") -> {
+                    val cleaned = input.replace(Regex("(search gallery|find photo|חפש בגלריה|תמונות של)"), "").trim()
                     ToolCallPayload(tool = "search_gallery", query = cleaned.ifBlank { "screenshot" })
                 }
                 lower.contains("diag") || lower.contains("battery") || lower.contains("thermal") || lower.contains("ram") ||
-                    lower.contains("סוללה") || lower.contains("חום") || lower.contains("טמפ") || lower.contains("אבחון") -> {
+                    lower.contains("סוללה") || lower.contains("טמפ") || lower.contains("אבחון") || lower.contains("מצב הטלפון") -> {
                     ToolCallPayload(tool = "run_diagnostics")
                 }
-                lower.contains("model") || lower.contains("מודל") -> {
+                lower.contains("model status") || lower.contains("מצב מודלים") -> {
                     ToolCallPayload(tool = "model_status")
                 }
                 else -> ToolCallPayload(tool = "chat", reply = "")

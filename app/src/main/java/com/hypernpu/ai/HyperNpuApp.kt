@@ -11,6 +11,7 @@ import com.hypernpu.ai.rag.VectorStore
 import com.hypernpu.ai.rag.VisualRagEngine
 import com.hypernpu.ai.vision.NpuVisionEngine
 import com.hypernpu.ai.vision.SmartCurationEngine
+import com.hypernpu.ai.web.WebSearchEngine
 
 class AppContainer(app: Application) {
     val arbiter = ResourceArbiter(app)
@@ -20,6 +21,7 @@ class AppContainer(app: Application) {
     val smartCurationEngine = SmartCurationEngine(app, arbiter, visionEngine, vectorStore)
     val visualRagEngine = VisualRagEngine(app, arbiter, visionEngine, modelRepository, vectorStore)
     val diagnosticsEngine = DiagnosticsEngine(app)
+    val webSearchEngine = WebSearchEngine()
     val llmEngine: LlmEngine = LiteRtLmBackend(app)
     val toolRegistry = LocalToolRegistry(
         arbiter = arbiter,
@@ -27,7 +29,8 @@ class AppContainer(app: Application) {
         llmEngine = llmEngine,
         curationEngine = smartCurationEngine,
         visualRagEngine = visualRagEngine,
-        diagnosticsEngine = diagnosticsEngine
+        diagnosticsEngine = diagnosticsEngine,
+        webSearchEngine = webSearchEngine
     )
 
     init {

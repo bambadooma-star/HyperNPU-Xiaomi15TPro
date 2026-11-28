@@ -24,6 +24,11 @@ data class DownloadProgress(
     val error: String? = null
 )
 
+data class OrphanedFilesInfo(
+    val count: Int = 0,
+    val totalMb: Double = 0.0
+)
+
 /**
  * Hot-swappable model registry backed by external or bundled models_manifest.json.
  * Models are stored in getExternalFilesDir("models") and decoupled from the APK.
@@ -52,6 +57,17 @@ class ModelRepository(private val context: Context) {
     private val _downloadProgress = MutableStateFlow<DownloadProgress?>(null)
     val downloadProgress: StateFlow<DownloadProgress?> = _downloadProgress.asStateFlow()
 
+    private val _selectedLlmId = MutableStateFlow<String?>(null)
+    val selectedLlmId: StateFlow<String?> = _selectedLlmId.asStateFlow()
+
+    private val _orphanedFiles = MutableStateFlow(OrphanedFilesInfo())
+    val orphanedFiles: StateFlow<OrphanedFilesInfo> = _orphanedFiles.asStateFlow()
+
+    fun selectLlmModel(id: String) {
+        _selectedLlmId.value = id
+        HyperLog.i("Models", "Selected active LLM: $id")
+    }
+
     fun loadManifest(): ManifestConfig {
         val externalManifest = File(context.getExternalFilesDir(null) ?: context.filesDir, "models_manifest.json")
         val raw = if (externalManifest.exists()) {
@@ -76,7 +92,34 @@ class ModelRepository(private val context: Context) {
             )
         }
         _statuses.value = list
+
+        val validNames = manifest.models.map { it.filename }.toSet()
+        val isDownloading = _downloadProgress.value?.isDownloading == true
+        val orphans = (modelsDir.listFiles() ?: emptyArray()).filter { f ->
+            f.isFile && f.name !in validNames && (!isDownloading || (!f.name.endsWith(".part") && !f.name.endsWith(".tmp")))
+        }
+        _orphanedFiles.value = OrphanedFilesInfo(
+            count = orphans.size,
+            totalMb = orphans.sumOf { it.length() } / (1024.0 * 1024.0)
+        )
         return list
+    }
+
+    suspend fun deleteOrphanedModels(): Int = withContext(Dispatchers.IO) {
+        val manifest = loadManifest()
+        val validNames = manifest.models.map { it.filename }.toSet()
+        val orphans = (modelsDir.listFiles() ?: emptyArray()).filter { f ->
+            f.isFile && f.name !in validNames
+        }
+        var deleted = 0
+        for (f in orphans) {
+            if (f.delete()) {
+                deleted++
+                HyperLog.i("Models", "Cleaned old/orphaned model: ${f.name}")
+            }
+        }
+        refreshStatuses()
+        deleted
     }
 
     fun getInstalledModelFile(role: ModelRole): File? {
@@ -86,8 +129,22 @@ class ModelRepository(private val context: Context) {
 
     fun getBestInstalledLlmModel(): ModelInstallStatus? {
         val installedLlms = refreshStatuses().filter { it.entry.role == ModelRole.LLM_LITERTLM && it.installed }
+        val preferredId = _selectedLlmId.value
+        if (preferredId != null) {
+            installedLlms.firstOrNull { it.entry.id == preferredId }?.let { return it }
+        }
         return installedLlms.firstOrNull { it.entry.accelerator == AcceleratorTarget.NPU }
             ?: installedLlms.firstOrNull()
+    }
+
+    suspend fun downloadAllMissing(): List<String> {
+        val missing = refreshStatuses().filter { !it.installed && it.entry.downloadUrl.isNotBlank() }
+        val results = mutableListOf<String>()
+        for (item in missing) {
+            val res = downloadModel(item.entry)
+            results += if (res.isSuccess) "${item.entry.id}: OK" else "${item.entry.id}: ${res.exceptionOrNull()?.message}"
+        }
+        return results
     }
 
     fun getInstalledModelById(id: String): File? {

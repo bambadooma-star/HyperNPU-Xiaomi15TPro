@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.provider.MediaStore
 import com.hypernpu.ai.core.arbiter.ResourceArbiter
 import com.hypernpu.ai.core.arbiter.WorkloadKind
+import com.hypernpu.ai.core.logging.HyperLog
 import com.hypernpu.ai.core.models.ModelRepository
 import com.hypernpu.ai.core.models.ModelRole
 import com.hypernpu.ai.vision.NpuVisionEngine
@@ -39,9 +40,11 @@ class VisualRagEngine(
         val acquired = arbiter.acquireWorkload(WorkloadKind.VISION_NPU)
         if (acquired.isFailure) return@withContext Result.failure(acquired.exceptionOrNull()!!)
 
-        visionEngine.ensureLoaded()
+        val backend = visionEngine.ensureLoaded()
         val existingIds = vectorStore.getIndexedIds()
         var newlyIndexed = 0
+        var totalCursor = 0
+        HyperLog.i("RAG", "Starting VisualRAG indexing (backend=$backend, alreadyIndexed=${existingIds.size})")
 
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
@@ -68,6 +71,7 @@ class VisualRagEngine(
             val hCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
 
             while (c.moveToNext() && newlyIndexed < maxNew) {
+                totalCursor++
                 val id = c.getLong(idCol)
                 if (id in existingIds) continue
 
@@ -108,6 +112,7 @@ class VisualRagEngine(
                 newlyIndexed++
             }
         }
+        HyperLog.i("RAG", "Indexed $newlyIndexed new photos (cursorSeen=$totalCursor, totalDB=${vectorStore.getIndexedCount()})")
         Result.success(newlyIndexed)
     }
 

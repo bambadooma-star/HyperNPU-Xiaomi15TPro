@@ -21,14 +21,17 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,7 +42,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.hypernpu.ai.core.models.ModelRepository
+import com.hypernpu.ai.llm.LlmEngine
 import com.hypernpu.ai.llm.LocalToolRegistry
+import com.hypernpu.ai.ui.theme.AmberWarn
+import com.hypernpu.ai.ui.theme.EmeraldOk
 import kotlinx.coroutines.launch
 
 data class ChatBubble(
@@ -53,19 +60,32 @@ data class ChatBubble(
 @Composable
 fun ChatScreen(
     toolRegistry: LocalToolRegistry,
+    modelRepository: ModelRepository,
+    llmEngine: LlmEngine,
+    onOpenModelManager: () -> Unit,
     onNavigateTab: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val statuses by modelRepository.statuses.collectAsState()
+    val selectedLlmId by modelRepository.selectedLlmId.collectAsState()
+
+    val activeLlm = remember(statuses, selectedLlmId) {
+        modelRepository.getBestInstalledLlmModel()
+    }
+
     var input by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
+    var webEnabled by remember { mutableStateOf(true) }
+    var npuOnly by remember { mutableStateOf(false) }
+    var currentBackend by remember { mutableStateOf(llmEngine.backendName) }
     var messages by remember {
         mutableStateOf(
             listOf(
                 ChatBubble(
                     id = 1L,
                     isUser = false,
-                    text = "HyperNPU Assistant ready (100% Offline). Say 'Hi' / 'היי' or tap a quick action below."
+                    text = "HyperNPU Assistant ready (Live Web + Phone Telemetry). Ask anything in Hebrew or English!"
                 )
             )
         )
@@ -86,7 +106,12 @@ fun ChatScreen(
         messages = messages + userMsg
 
         scope.launch {
-            val result = toolRegistry.handleUserPrompt(trimmed)
+            val result = toolRegistry.handleUserPrompt(
+                userMessage = trimmed,
+                webEnabled = webEnabled,
+                npuOnly = npuOnly
+            )
+            currentBackend = llmEngine.backendName
             messages = messages + ChatBubble(
                 id = System.nanoTime(),
                 isUser = false,
@@ -101,17 +126,62 @@ fun ChatScreen(
         modifier = Modifier
             .fillMaxSize()
             .imePadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
+        // Active Model Banner + Web & NPU-Only Toggles
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (activeLlm != null) "Model: ${activeLlm.entry.name}" else "Model: None (Live Web Router)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (activeLlm != null) EmeraldOk else AmberWarn
+                        )
+                        Text(
+                            text = "Engine: $currentBackend",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(onClick = onOpenModelManager) {
+                        Text("Switch", maxLines = 1, softWrap = false)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = webEnabled,
+                        onClick = { webEnabled = !webEnabled },
+                        label = { Text(if (webEnabled) "Web: ON" else "Web: OFF", style = MaterialTheme.typography.labelSmall) }
+                    )
+                    FilterChip(
+                        selected = npuOnly,
+                        onClick = { npuOnly = !npuOnly },
+                        label = { Text(if (npuOnly) "NPU Only: ON" else "NPU Only: OFF", style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             listOf(
-                "בדוק סוללה" to "בדוק סוללה וטמפרטורה",
-                "היי" to "היי",
-                "Model status" to "Model status",
-                "Diagnostics" to "Run diagnostics"
+                "חדשות היום" to "תעשה לי סיכום חדשות היום",
+                "איזה יום היום?" to "איזה יום היום?",
+                "מצב הטלפון" to "מה מצב הטלפון?",
+                "בדוק סוללה" to "בדוק סוללה וטמפרטורה"
             ).forEach { (label, prompt) ->
                 AssistChip(
                     onClick = { send(prompt) },
@@ -172,7 +242,7 @@ fun ChatScreen(
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                placeholder = { Text(if (isBusy) "Running on NPU..." else "Ask HyperNPU (EN / עברית)...") },
+                placeholder = { Text(if (isBusy) "Thinking..." else "Ask HyperNPU (EN / עברית)...") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = { send(input) }),

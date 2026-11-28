@@ -5,13 +5,17 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AutoFixHigh
@@ -31,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -38,14 +43,20 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.hypernpu.ai.AppContainer
+import com.hypernpu.ai.R
 import com.hypernpu.ai.ui.components.LogViewerSheet
 import com.hypernpu.ai.ui.components.ModelManagerSheet
 import com.hypernpu.ai.ui.screens.ChatScreen
@@ -63,22 +74,38 @@ fun HyperNpuRoot(container: AppContainer) {
     var showModelSheet by remember { mutableStateOf(false) }
     var showLogsSheet by remember { mutableStateOf(false) }
 
-    val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_IMAGES
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
+    val mediaPermissions = remember {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES
+            )
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
     }
 
     var hasMediaPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, mediaPermission) == PackageManager.PERMISSION_GRANTED
-        )
+        mutableStateOf(hasGalleryAccess(context))
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasMediaPermission = hasGalleryAccess(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasMediaPermission = granted
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasMediaPermission = hasGalleryAccess(context)
     }
 
     LaunchedEffect(Unit) {
@@ -93,13 +120,21 @@ fun HyperNpuRoot(container: AppContainer) {
             topBar = {
                 TopAppBar(
                     title = {
-                        Column {
-                            Text("HyperNPU", fontWeight = FontWeight.Bold)
-                            Text(
-                                "${arbiterState.activeWorkload.label} • ${arbiterState.availableRamMb}MB RAM • ${arbiterState.thermalLabel}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_hypernpu_logo),
+                                contentDescription = "HyperNPU Logo",
+                                modifier = Modifier.size(28.dp)
                             )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text("HyperNPU", fontWeight = FontWeight.Bold)
+                                Text(
+                                    "${arbiterState.activeWorkload.label} • ${arbiterState.availableRamMb}MB RAM • ${arbiterState.thermalLabel}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                     },
                     actions = {
@@ -164,7 +199,7 @@ fun HyperNpuRoot(container: AppContainer) {
                                 modifier = Modifier.weight(1f)
                             )
                             androidx.compose.material3.TextButton(
-                                onClick = { permissionLauncher.launch(mediaPermission) }
+                                onClick = { permissionLauncher.launch(mediaPermissions) }
                             ) {
                                 Text("Grant")
                             }
@@ -176,16 +211,19 @@ fun HyperNpuRoot(container: AppContainer) {
                     0 -> CurateScreen(
                         curationEngine = container.smartCurationEngine,
                         hasPermission = hasMediaPermission,
-                        onRequestPermission = { permissionLauncher.launch(mediaPermission) }
+                        onRequestPermission = { permissionLauncher.launch(mediaPermissions) }
                     )
                     1 -> SearchScreen(
                         visualRagEngine = container.visualRagEngine,
                         hasPermission = hasMediaPermission,
-                        onRequestPermission = { permissionLauncher.launch(mediaPermission) }
+                        onRequestPermission = { permissionLauncher.launch(mediaPermissions) }
                     )
                     2 -> DiagnosticsScreen(diagnosticsEngine = container.diagnosticsEngine)
                     3 -> ChatScreen(
                         toolRegistry = container.toolRegistry,
+                        modelRepository = container.modelRepository,
+                        llmEngine = container.llmEngine,
+                        onOpenModelManager = { showModelSheet = true },
                         onNavigateTab = { tab ->
                             selectedTab = when (tab) {
                                 "curate" -> 0
@@ -210,4 +248,16 @@ fun HyperNpuRoot(container: AppContainer) {
             LogViewerSheet(onDismiss = { showLogsSheet = false })
         }
     }
+}
+
+private fun hasGalleryAccess(context: android.content.Context): Boolean {
+    val full = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+    } else {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+    val partial = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+    } else false
+    return full || partial
 }

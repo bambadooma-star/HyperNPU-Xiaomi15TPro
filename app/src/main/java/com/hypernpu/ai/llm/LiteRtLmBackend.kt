@@ -14,24 +14,27 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * LiteRT-LM backend targeting MediaTek NPU 890 (MT6991) FIRST,
- * with automatic fallback to Immortalis-G925 GPU -> CPU.
+ * LiteRT-LM backend supporting strict NPU-Only mode (no GPU/CPU fallback)
+ * as well as automatic NPU -> GPU -> CPU routing.
  */
 class LiteRtLmBackend(private val context: Context) : LlmEngine {
 
     private val mutex = Mutex()
     private var engine: Engine? = null
     private var loadedModelPath: String? = null
+    private var loadedWithNpuOnly: Boolean = false
     private var activeBackend: String = "LiteRT-LM (Unloaded)"
+
+    override var npuOnlyMode: Boolean = false
 
     override val backendName: String
         get() = activeBackend
 
-    override fun isLoaded(): Boolean = engine != null
+    override fun isLoaded(): Boolean = engine != null && loadedWithNpuOnly == npuOnlyMode
 
     override suspend fun load(modelPath: String): Result<Unit> = mutex.withLock {
         withContext(Dispatchers.IO) {
-            if (engine != null && loadedModelPath == modelPath) {
+            if (engine != null && loadedModelPath == modelPath && loadedWithNpuOnly == npuOnlyMode) {
                 return@withContext Result.success(Unit)
             }
             runCatching {
@@ -41,58 +44,82 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
 
                 val t0 = System.currentTimeMillis()
                 val nativeLibDir = context.applicationInfo.nativeLibraryDir
-                HyperLog.i("LLM", "Loading $modelPath (nativeLibDir=$nativeLibDir)")
+                val isGpuOnly = modelPath.contains("-gpu.", ignoreCase = true)
+                HyperLog.i("LLM", "Loading $modelPath (npuOnly=$npuOnlyMode, isGpuOnly=$isGpuOnly)")
 
-                // 1. Try MediaTek NPU 890 first
-                val npuAttempt = runCatching {
-                    val npuCfg = EngineConfig(
-                        modelPath = modelPath,
-                        backend = Backend.NPU(nativeLibraryDir = nativeLibDir),
-                        cacheDir = context.cacheDir.path
-                    )
-                    Engine(npuCfg).also {
-                        it.initialize()
-                        activeBackend = "LiteRT-LM (NPU 890)"
-                    }
-                }.onFailure { err ->
-                    HyperLog.w("LLM", "NPU backend init failed, falling back to GPU", err)
-                }
-
-                // 2. Fallback to Immortalis-G925 GPU
-                val gpuOrNpu = npuAttempt.getOrElse {
+                val createdEngine: Engine = if (npuOnlyMode) {
                     runCatching {
-                        val gpuCfg = EngineConfig(
+                        val npuCfg = EngineConfig(
                             modelPath = modelPath,
-                            backend = Backend.GPU(),
+                            backend = Backend.NPU(nativeLibraryDir = nativeLibDir),
                             cacheDir = context.cacheDir.path
                         )
-                        Engine(gpuCfg).also {
+                        Engine(npuCfg).also {
                             it.initialize()
-                            activeBackend = "LiteRT-LM (GPU)"
+                            activeBackend = "LiteRT-LM (NPU 890 ONLY)"
+                        }
+                    }.getOrElse { err ->
+                        activeBackend = "NPU-Only Blocked (No MT6991 NPU graph)"
+                        HyperLog.e("LLM", "NPU-Only mode rejected GPU/CPU fallback", err)
+                        throw IllegalStateException(
+                            "NPU-Only mode is ON: this .litertlm lacks a precompiled MT6991 NPU graph (GPU/CPU fallback blocked). Turn NPU-Only OFF to run on Immortalis-G925 GPU.",
+                            err
+                        )
+                    }
+                } else if (!isGpuOnly) {
+                    runCatching {
+                        val npuCfg = EngineConfig(
+                            modelPath = modelPath,
+                            backend = Backend.NPU(nativeLibraryDir = nativeLibDir),
+                            cacheDir = context.cacheDir.path
+                        )
+                        Engine(npuCfg).also {
+                            it.initialize()
+                            activeBackend = "LiteRT-LM (NPU 890)"
                         }
                     }.onFailure { err ->
-                        HyperLog.w("LLM", "GPU backend init failed, falling back to CPU", err)
+                        HyperLog.w("LLM", "NPU init failed, falling back to GPU", err)
                     }.getOrElse {
-                        // 3. Final fallback to CPU
-                        val cpuCfg = EngineConfig(
-                            modelPath = modelPath,
-                            backend = Backend.CPU(),
-                            cacheDir = context.cacheDir.path
-                        )
-                        Engine(cpuCfg).also {
-                            it.initialize()
-                            activeBackend = "LiteRT-LM (CPU)"
-                        }
+                        initGpuOrCpu(modelPath)
                     }
+                } else {
+                    initGpuOrCpu(modelPath)
                 }
 
-                engine = gpuOrNpu
+                engine = createdEngine
                 loadedModelPath = modelPath
+                loadedWithNpuOnly = npuOnlyMode
                 val dt = System.currentTimeMillis() - t0
                 HyperLog.i("LLM", "Model ready on $activeBackend in ${dt}ms")
                 Unit
             }.onFailure { err ->
                 HyperLog.e("LLM", "Failed to load LLM from $modelPath", err)
+            }
+        }
+    }
+
+    private fun initGpuOrCpu(modelPath: String): Engine {
+        return runCatching {
+            val gpuCfg = EngineConfig(
+                modelPath = modelPath,
+                backend = Backend.GPU(),
+                cacheDir = context.cacheDir.path
+            )
+            Engine(gpuCfg).also {
+                it.initialize()
+                activeBackend = "LiteRT-LM (GPU)"
+            }
+        }.onFailure { err ->
+            HyperLog.w("LLM", "GPU init failed, falling back to CPU", err)
+        }.getOrElse {
+            val cpuCfg = EngineConfig(
+                modelPath = modelPath,
+                backend = Backend.CPU(),
+                cacheDir = context.cacheDir.path
+            )
+            Engine(cpuCfg).also {
+                it.initialize()
+                activeBackend = "LiteRT-LM (CPU)"
             }
         }
     }
@@ -107,13 +134,16 @@ class LiteRtLmBackend(private val context: Context) : LlmEngine {
     }.flowOn(Dispatchers.IO)
 
     override suspend fun generateOnce(prompt: String): Result<String> = withContext(Dispatchers.IO) {
+        val currentEngine = engine ?: return@withContext Result.failure(IllegalStateException("LLM engine not loaded"))
         val t0 = System.currentTimeMillis()
         runCatching {
-            val sb = StringBuilder()
-            generateStream(prompt).collect { sb.append(it) }
+            HyperLog.i("LLM", "Starting generation on $activeBackend...")
+            val reply = currentEngine.createConversation().use { conversation ->
+                conversation.sendMessage(prompt).toString()
+            }
             val dt = System.currentTimeMillis() - t0
-            HyperLog.i("LLM", "Generated ${sb.length} chars on $activeBackend in ${dt}ms")
-            sb.toString()
+            HyperLog.i("LLM", "Generated ${reply.length} chars on $activeBackend in ${dt}ms")
+            reply
         }.onFailure { err ->
             HyperLog.e("LLM", "Generation failed on $activeBackend", err)
         }
